@@ -72,6 +72,34 @@ impl Placement {
         self.uv(width, height) == [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
     }
 
+    /// A legacy 16:9 interface filling a wide output needs a centered
+    /// destination at its own aspect. Explicitly positioned planes keep
+    /// the title's placement.
+    pub(crate) fn center_legacy_ui(
+        self,
+        surface: (u64, u32),
+        (width, height): (u32, u32),
+    ) -> Option<Self> {
+        if self.dest.is_some_and(|dest| dest != [0.0, 0.0, 1.0, 1.0]) {
+            return None;
+        }
+        let (source_width, source_height) = self.source.map_or(surface, |[l, t, r, b]| {
+            ((r - l) as u64, (b - t) as u32)
+        });
+        let band = (u64::from(height) * 16 + 4) / 9;
+        if source_height == 0 || source_width * 9 != u64::from(source_height) * 16
+            || band == 0 || band >= u64::from(width)
+        {
+            return None;
+        }
+
+        let left = (u64::from(width) - band) / 2;
+        Some(Self {
+            dest: Some([left as f32 / width as f32, 0.0, (left + band) as f32 / width as f32, 1.0]),
+            ..self
+        })
+    }
+
     /// The shader's constants: the source as texture coordinates, then the
     /// place on the screen.
     pub(crate) fn uv(&self, width: u64, height: u32) -> [f32; 8] {
@@ -86,11 +114,17 @@ impl Placement {
 
 /// Root constants: each plane's source and place (8 each), whether there
 /// is a second plane, the shadow lift, whether the output is HDR10 (PQ),
-/// then the interface's paper white, then the exposure scale (1 is off).
-const CONSTANTS: u32 = 21;
+/// then the interface's paper white, then the exposure scale (1 is off),
+/// then whether to clear cinematic bars.
+const CONSTANTS: u32 = 22;
+
+const UI_COLOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+pub(crate) const UI_COLOR_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
 
 pub(crate) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=21, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=22, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -100,6 +134,7 @@ cbuffer Planes : register(b0) {
     uint has_over; float shadow_lift;
     uint pq; float paper_white;
     float exposure;
+    uint clear_cinematic_bars;
 };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -165,10 +200,44 @@ float4 ps_pq(float4 s, float4 o) {
     float3 l = ui * a + pq_to_linear(clean(s.rgb)) * exposure * (1 - a);
     return float4(clean(linear_to_pq(l)), 1);
 }
-float4 ps(V v) : SV_Target {
+bool opaque_black(float4 color) {
+    return color.a >= 0.995 && all(color.rgb <= 0.004);
+}
+
+// The legacy overlay sometimes contains a pair of opaque black strips.
+// Sample across a row to distinguish them from black parts of HUD artwork.
+bool black_overlay_row(float y) {
+    [unroll]
+    for (uint i = 0; i < 5; ++i) {
+        float x = lerp(over_place.x, over_place.z, (i + 0.5) / 5.0);
+        if (!opaque_black(plane(over, over_source, over_place, float2(x, y)))) return false;
+    }
+    return true;
+}
+
+bool covered_scene_row(float2 uv) {
+    [branch]
+    if (!black_overlay_row(uv.y)) return false;
+
+    // Both edges must be covered and the middle of the overlay must be open.
+    // Leave a full-screen fade or a black loading background alone.
+    [branch]
+    if (!black_overlay_row(0.005) || !black_overlay_row(0.995)
+        || black_overlay_row(0.5)) return false;
+
+    // The scene under the strip must reach the frame edge. Check both sides
+    // outside the legacy UI and the middle; leave a black scene unchanged.
+    float3 left = plane(scene, scene_source, scene_place, float2(0.125, uv.y)).rgb;
+    float3 middle = plane(scene, scene_source, scene_place, float2(0.5, uv.y)).rgb;
+    float3 right = plane(scene, scene_source, scene_place, float2(0.875, uv.y)).rgb;
+    return any(max(left, max(middle, right)) > 0.008);
+}
+
+float4 composite(V v, out float4 o) {
     float4 s = plane(scene, scene_source, scene_place, v.uv);
+    o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
     if (pq != 0) {
-        return ps_pq(s, has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0);
+        return ps_pq(s, o);
     }
     // DARNER_EXPOSURE: scale linear light (gamma 2.2), before the lift and the interface.
     if (exposure != 1.0) {
@@ -179,8 +248,24 @@ float4 ps(V v) : SV_Target {
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
-    float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
+    [branch]
+    if (clear_cinematic_bars != 0 && (v.uv.y < 0.16 || v.uv.y > 0.84)
+        && opaque_black(o) && covered_scene_row(v.uv)) {
+        o = 0;
+    }
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target {
+    float4 o;
+    return composite(v, o);
+}
+struct Composed { float4 color : SV_Target0; float4 ui : SV_Target1; };
+[RootSignature(RS)]
+Composed ps_with_ui(V v) {
+    Composed out_;
+    out_.color = composite(v, out_.ui);
+    return out_;
 }
 // One plane alone, unclamped: what a copy into a swap chain of its family
 // would show (a float swap chain keeps values above one).
@@ -210,9 +295,14 @@ fn clean() -> bool {
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    ui: Option<UiTargets>,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
     format: DXGI_FORMAT,
+}
+struct UiTargets {
+    pso: ID3D12PipelineState,
+    colors: Vec<Option<ID3D12Resource>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -256,24 +346,44 @@ impl Composer {
         format: DXGI_FORMAT,
         entry: PCSTR,
     ) -> windows::core::Result<Self> {
-        let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"))?,
-            compile(entry, s!("ps_5_1"))?,
-        );
-        // SAFETY: the blobs' own bytes, alive through the calls.
+        let vs = compile(s!("vs"), s!("vs_5_1"))?;
+        // SAFETY: the blob owns the bytes through signature creation.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize())
+        };
+        crate::pipeline::samplers::know_own(device, bytes);
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes) }?;
+        let pso = Self::pipeline(device, &root, &vs, format, entry, false)?;
+        Ok(Self {
+            root,
+            pso,
+            ui: None,
+            views: Vec::new(),
+            step: unsafe {
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            },
+            format,
+        })
+    }
+
+    fn pipeline(
+        device: &ID3D12Device,
+        root: &ID3D12RootSignature,
+        vs: &ID3DBlob,
+        format: DXGI_FORMAT,
+        entry: PCSTR,
+        with_ui: bool,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let ps = compile(entry, s!("ps_5_1"))?;
+        // SAFETY: the shaders and root signature live through pipeline creation.
         unsafe {
-            let bytes = |b: &ID3DBlob| {
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-            };
-            crate::pipeline::samplers::know_own(device, bytes(&vs));
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),
                 BytecodeLength: b.GetBufferSize(),
             };
             let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                VS: code(&vs),
+                pRootSignature: std::mem::transmute_copy(root),
+                VS: code(vs),
                 PS: code(&ps),
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
@@ -292,16 +402,71 @@ impl Composer {
             desc.RTVFormats[0] = format;
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-            let pso = device.CreateGraphicsPipelineState(&desc)?;
-            Ok(Composer {
-                root,
-                pso,
-                views: Vec::new(),
-                step: device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
-                format,
-            })
+            if with_ui {
+                desc.NumRenderTargets = 2;
+                desc.RTVFormats[1] = UI_COLOR_FORMAT;
+                desc.BlendState.IndependentBlendEnable = true.into();
+                desc.BlendState.RenderTarget[1].RenderTargetWriteMask =
+                    D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            }
+            device.CreateGraphicsPipelineState(&desc)
         }
+    }
+
+    // Each command-list slot retains its UI color target until that slot can
+    // be reused, just like its shader resource views.
+    fn ui_target(
+        &mut self,
+        device: &ID3D12Device,
+        slot: usize,
+        (width, height): (u32, u32),
+    ) -> windows::core::Result<(ID3D12Resource, ID3D12PipelineState)> {
+        let ui = match self.ui {
+            Some(ref mut ui) => ui,
+            None => {
+                let vs = compile(s!("vs"), s!("vs_5_1"))?;
+                let pso = Self::pipeline(device, &self.root, &vs, self.format, s!("ps_with_ui"), true)?;
+                self.ui.insert(UiTargets { pso, colors: Vec::new() })
+            }
+        };
+        if ui.colors.len() <= slot {
+            ui.colors.resize_with(slot + 1, || None);
+        }
+        let color = &mut ui.colors[slot];
+        if let Some(texture) = color {
+            // SAFETY: this slot owns a live texture.
+            let desc = unsafe { texture.GetDesc() };
+            if (desc.Width, desc.Height) == (u64::from(width), height) {
+                return Ok((texture.clone(), ui.pso.clone()));
+            }
+        }
+        let mut texture = None;
+        // SAFETY: a fresh single-sample RGBA render target.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(width),
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: UI_COLOR_FORMAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                UI_COLOR_STATE,
+                None,
+                &mut texture,
+            )?;
+        }
+        let texture: ID3D12Resource = texture.ok_or(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ))?;
+        *color = Some(texture.clone());
+        Ok((texture, ui.pso.clone()))
     }
 
     /// Each presenter command-list slot owns its own pair of SRVs. The swap
@@ -317,7 +482,17 @@ impl Composer {
         overlay: Option<(&ID3D12Resource, DXGI_FORMAT, Placement)>,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
-    ) -> windows::core::Result<()> {
+        capture_ui: bool,
+        clear_cinematic_bars: bool,
+    ) -> windows::core::Result<Option<ID3D12Resource>> {
+        let ui = if capture_ui {
+            self.ui_target(&host.device, slot, (width, height)).map_err(|err| {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| tracing::warn!(%err, "could not make the centered UI target for frame generation"));
+            }).ok()
+        } else {
+            None
+        };
         let mut constants = [0u32; CONSTANTS as usize];
         let planes = [Some(base), overlay];
         for (i, plane) in planes.iter().enumerate() {
@@ -333,6 +508,7 @@ impl Composer {
         constants[18] = u32::from(self.format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::host::hdr_active());
         constants[19] = crate::host::paper_white().to_bits();
         constants[20] = exposure_scale(exposure_ev()).to_bits();
+        constants[21] = u32::from(clear_cinematic_bars);
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -375,10 +551,19 @@ impl Composer {
                 host.device.CreateShaderResourceView(resource, Some(&desc), at);
             }
             let rtv = host.rtv(Some(back), None);
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            if let Some((target, pso)) = &ui {
+                list.ResourceBarrier(&[crate::host::transition(
+                    target, UI_COLOR_STATE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                let rtvs = [rtv, host.rtv(Some(target), None)];
+                list.OMSetRenderTargets(2, Some(rtvs.as_ptr()), false, None);
+                list.SetPipelineState(pso);
+            } else {
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.SetPipelineState(&self.pso);
+            }
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
             list.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
             list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
@@ -397,8 +582,13 @@ impl Composer {
                 bottom: height as i32,
             }]);
             list.DrawInstanced(3, 1, 0, 0);
+            if let Some((target, _)) = &ui {
+                list.ResourceBarrier(&[crate::host::transition(
+                    target, D3D12_RESOURCE_STATE_RENDER_TARGET, UI_COLOR_STATE,
+                )]);
+            }
         }
-        Ok(())
+        Ok(ui.map(|(target, _)| target))
     }
 }
 
@@ -813,6 +1003,8 @@ mod tests {
                     Some((&overlay, format, Placement::WHOLE)),
                     &output,
                     (3, 1),
+                    false,
+                    false,
                 )
                 .unwrap();
             crate::barstat::rb(cmds, &[crate::host::transition(
@@ -897,7 +1089,7 @@ mod tests {
                     cmds.ClearRenderTargetView(rtv, color, Some(&[rect]));
                 }
                 cmds.ResourceBarrier(&[crate::host::transition(&base, target, read)]);
-                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1)).unwrap();
+                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1), false, false).unwrap();
                 cmds.ResourceBarrier(&[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
                 list.close();
@@ -939,6 +1131,20 @@ mod tests {
 #[cfg(test)]
 mod placement_tests {
     use super::Placement;
+
+    #[test]
+    fn legacy_ui_is_centered_at_its_original_aspect() {
+        let overlay = Placement {
+            source: Some([0, 0, 3840, 2160]),
+            dest: Some([0.0, 0.0, 1.0, 1.0]),
+        };
+        let fitted = overlay.center_legacy_ui((3840, 2160), (3840, 1080)).unwrap();
+        assert_eq!(fitted.uv(3840, 2160), [0.0, 0.0, 1.0, 1.0, 0.25, 0.0, 0.75, 1.0]);
+        assert_eq!(overlay.center_legacy_ui((3840, 2160), (2560, 1440)), None);
+        assert_eq!(Placement::WHOLE.center_legacy_ui((3840, 1080), (3840, 1080)), None);
+        let placed = Placement { dest: Some([0.25, 0.25, 0.75, 0.75]), ..overlay };
+        assert_eq!(placed.center_legacy_ui((3840, 2160), (3840, 1080)), None);
+    }
 
     #[test]
     fn placements_are_texture_coordinates_and_screen_fractions() {
