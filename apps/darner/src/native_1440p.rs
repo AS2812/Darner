@@ -184,11 +184,11 @@ const LISTED_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (
 /// but with the height the same the title does not send its notice of a new
 /// display size (`0xD8C3A0`), so nothing made for 2560x1440 is made again.
 /// The scene then follows 3440x1440 while the window, the UI targets and the
-/// upscaler stay 2560x1440, and the frame
-/// is part one width and part the other (blocks of stale picture, characters
-/// see-through, a straight edge at 2560/3440 of the width). The SDR mode is
-/// the output itself then, so the title finds it as listed: every one of
-/// those sizes is the output's. An output the title lists already (2560x1440
+/// upscaler stay 2560x1440, and the frame is part one width and part the
+/// other (blocks of stale picture, characters see-through, a straight edge
+/// at 2560/3440 of the width). So the SDR mode is made the output itself:
+/// the title finds the output listed, and every one of those sizes is the
+/// output's from the start. An output the title lists already (2560x1440
 /// among them) needs nothing.
 pub(super) fn display_mode(output: (u32, u32)) -> Option<(u32, u32)> {
     (!LISTED_MODES.contains(&output)).then_some(output)
