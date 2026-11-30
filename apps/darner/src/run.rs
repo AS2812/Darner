@@ -533,12 +533,25 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
-        // The display mode reported to the title stays the 3840x2160 default
-        // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
+        // The output is the title's own settings' (`native_1440p::prepare`).
+        // The host draws the frontend's legacy-canvas triangle by its size
+        // (`DARNER_NATIVE_OUTPUT`, `draw.rs`).
+        let output = (native_1440p::width(), native_1440p::height());
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("DARNER_NATIVE_1440P", "1");
+            std::env::set_var("DARNER_NATIVE_OUTPUT", format!("{}x{}", output.0, output.1));
+        }
+        // The display mode reported to the title (`dxgi::display_size`)
+        // stays the 3840x2160 default, as on Series S, while the image lists
+        // it; an output of another shape is listed in its place in the image
+        // (`native_1440p::display_mode`), and reported the same.
+        if let Some((mode_w, mode_h)) = native_1440p::display_mode(output) {
+            // SAFETY: as above, nothing else runs yet.
+            unsafe {
+                std::env::set_var("DARNER_DISPLAY_MODE", format!("{mode_w}x{mode_h}"));
+            }
+            println!("display        mode {mode_w}x{mode_h} listed for the title in place of 3840x2160 (window, UI targets and upscaler at the output's size)");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
