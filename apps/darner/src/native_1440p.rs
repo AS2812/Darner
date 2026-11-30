@@ -42,12 +42,14 @@ fn allow_modded() -> bool {
 }
 
 /// The output size. `DARNER_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
-/// 720..=4320, multiples of 8). Otherwise it follows the shape of the main
-/// monitor: 2560x1440 on a 16:9 one (as before), and on a wider one with
-/// at least 1440 lines 1440 lines with the width of that shape, so the title
-/// draws a picture of the monitor's shape and nothing is stretched or boxed:
-/// 3440x1440 on 21:9, 5120x1440 on 32:9. Any other monitor (fewer lines,
-/// or taller than 16:9) gets 2560x1440 (see [`for_monitor`]).
+/// 720..=4320, multiples of 8). Otherwise 2560x1440, or with
+/// `DARNER_NATIVE_WIDE=1` the shape of the main monitor: 2560x1440 on a
+/// 16:9 one, and on a wider one with at least 1440 lines 1440 lines with the
+/// width of that shape, so the title draws a picture of the monitor's shape
+/// and nothing is stretched or boxed: 3440x1440 on 21:9, 5120x1440 on 32:9.
+/// Any other monitor (fewer lines, or taller than 16:9) gets 2560x1440 (see
+/// [`for_monitor`]). The title's window, UI targets and upscaler follow the
+/// output through [`display_mode`].
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -76,10 +78,11 @@ pub(super) fn size() -> (u32, u32) {
                 );
                 DEFAULT
             }
-            // The monitor's shape only with DARNER_NATIVE_WIDE=1: a wider
-            // output (3440x1440) breaks the picture past 2560 columns (the
-            // title's upscaler and window stay 2560 wide: a seam at 74.4%,
-            // a ghosted half-head; issues 4015 4044 4058 3735 3707 3246).
+            // The monitor's shape only with DARNER_NATIVE_WIDE=1. A wider
+            // output (3440x1440) broke the picture past 2560 columns while
+            // the title's upscaler and window stayed 2560 wide (a seam at
+            // 74.4%, a ghosted half-head; issues 4015 4044 4058 3735 3707
+            // 3246); they follow the output now ([`display_mode`]).
             _ if std::env::var("DARNER_NATIVE_WIDE").as_deref() == Ok("1") => {
                 monitor_size().map_or(DEFAULT, for_monitor)
             }
