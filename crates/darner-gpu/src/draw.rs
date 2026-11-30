@@ -9442,6 +9442,7 @@ mod tests {
     /// output's size: 2560x1440 unless the runner names another.
     #[test]
     fn the_frontend_viewport_follows_the_native_output() {
+        use super::native_output_size;
         assert_eq!(native_output_size(None), (2560.0, 1440.0));
         assert_eq!(native_output_size(Some("3440x1440")), (3440.0, 1440.0));
         assert_eq!(native_output_size(Some(" 5120X1440 ")), (5120.0, 1440.0));
