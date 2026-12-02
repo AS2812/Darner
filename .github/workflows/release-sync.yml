@@ -1,0 +1,27 @@
+name: Synchronize releases
+
+on:
+  push:
+    branches: [mirror/releases]
+
+concurrency:
+  group: release-mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  releases:
+    if: github.repository == 'tyr0nsur/Darner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: mirror/releases
+          persist-credentials: false
+      - run: python3 publish.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MIRROR_DOWNLOAD_BASE: ${{ secrets.MIRROR_DOWNLOAD_BASE }}
