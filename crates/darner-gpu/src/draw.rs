@@ -5541,13 +5541,20 @@ impl State {
     /// With ray tracing on (software or hardware), a ray that reaches it missed for real: it
     /// runs, so windows and glass that face the sky show the sky, not black (RTX 2080 Ti,
     /// 2026-12-02). `DARNER_RAYMISS_KEEP=1` runs it always, `0` never.
+    ///
+    /// `DARNER_AMBIENT_SPECULAR_FILL=1` (off by default) runs it with ray tracing off too, while the
+    /// reflection stand-in follows it.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
             && !ASKED
                 .get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0"))
-                .unwrap_or_else(crate::pipeline::rays_found)
+                .unwrap_or_else(|| {
+                    // With the fill after it the program runs with ray tracing off too: the tiles
+                    // it alone writes are then written in every frame (`crate::ambient::fill_asked`).
+                    crate::pipeline::rays_found() || (crate::ambient::fill_asked() && crate::ambient::on(crate::ambient::Role::Miss))
+                })
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -5811,6 +5818,15 @@ impl State {
                     depth_size: [of.Width as u32, of.Height],
                 })
         };
+        // The light around in every texel of the rays' image, whatever depth the tables hold
+        // (`DARNER_AMBIENT_SPECULAR_FILL=1`, `crate::ambient::fill_asked`).
+        if role == Role::Miss
+            && crate::ambient::fill_asked()
+            && image.as_ref().is_some_and(|(of, image)| without_depth(of, *image))
+        {
+            crate::ambient::note_miss(MissNote::Bound);
+            return true;
+        }
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             // With the image and no depth: the light around, without a
