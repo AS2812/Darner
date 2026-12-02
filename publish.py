@@ -77,7 +77,7 @@ def update_assets(record, release):
     existing = {asset["name"]: asset for asset in release["assets"]}
     for asset in record["assets"]:
         name = asset["name"]
-        current = existing.pop(name, None)
+        current = existing.get(name)
         declared = f"sha256:{asset['sha256']}" if asset.get("sha256") else None
         if declared and current and current["size"] == asset["size"] and current.get("digest") == declared:
             continue
@@ -91,8 +91,7 @@ def update_assets(record, release):
         if uploaded["state"] != "uploaded" or uploaded["size"] != len(data) or uploaded.get("digest") != digest:
             raise RuntimeError(f"Could not verify uploaded release asset {name}")
         print(f"Verified {name} ({digest})")
-    for remaining in existing.values():
-        request(f"releases/assets/{remaining['id']}", "DELETE")
+    # A migrated release may retain metadata while its files stay on the mirror.
 
 
 def publish():
