@@ -1424,6 +1424,7 @@ fn fsr_present_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
 /// The swap chain was made through the proxy (or not, after all: then
 /// frame generation stays off).
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
+    FG_VSYNC.store(false, Relaxed);
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     HUDLESS_WANTED.store(proxied && FG_READY.load(Acquire) && PLAN.get().is_some_and(|p| p.asked.hudless), Release);
     if proxied {
@@ -3001,6 +3002,14 @@ pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
 }
 
+/// DLSS-G supports a nonzero sync interval only on builds that report it.
+/// Use the ordinary interval until the first successful state query.
+pub(crate) fn present_vsync_available() -> bool {
+    !SWAP_CHAIN_PROXIED.load(Acquire) || framegen_wanted() == 0 || FG_VSYNC.load(Relaxed)
+}
+
+static FG_VSYNC: AtomicBool = AtomicBool::new(false);
+
 /// Which frame generation provider is ready at the presenter.
 pub(crate) fn framegen_kind() -> Option<&'static str> {
     if FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) {
@@ -3083,11 +3092,13 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     generate_max = state.num_frames_to_generate_max,
                     min_size = state.min_width_or_height,
                     vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                    vsync_supported = state.is_vsync_support_available != 0,
                     "DLSS Frame Generation: slDLSSGGetState after the present"
                 );
             }
         }
         if state_read(code) {
+            FG_VSYNC.store(state.is_vsync_support_available != 0, Relaxed);
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);

@@ -6,6 +6,13 @@
 natively and emulates the console's system and graphics, from files **you** supply. It is in
 early development: one game runs so far, and compatibility with others varies.
 
+**[Download `darner-playtest.exe` for Windows (64-bit)][windows-download]** ·
+[Playtest release notes](https://codeberg.org/hamb/Darner/releases/tag/v2026.12.02.01-playtest)
+
+This is the playtest build from the `hamb/Darner` fork.
+
+[windows-download]: https://codeberg.org/hamb/Darner/releases/download/v2026.12.02.01-playtest/darner-playtest.exe
+
 > **Legally obtained games only.** This repository contains no game files, code or assets. You
 > need a game you own, dumped by you from your own console. We only give help for legally
 > obtained and dumped games, and we don't say where to get games. Darner is not affiliated with
@@ -60,8 +67,7 @@ early development: one game runs so far, and compatibility with others varies.
 
 **The easy way: one file, nothing to build**
 
-1. Download `darner.exe` from the
-   [latest release](https://codeberg.org/TrustNo1-Coder/Darner/releases/latest).
+1. [Download `darner-playtest.exe` for Windows][windows-download].
 2. Put it into the folder of **your own dump** of the title's Xbox Series
    build v1.0.2.1, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
@@ -70,10 +76,10 @@ early development: one game runs so far, and compatibility with others varies.
 Every setting of the in-game **F1** menu, what it does and what it costs, is explained in
 [The F1 menu: every setting explained](#the-f1-menu-every-setting-explained).
 
-Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
-by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
-Animated hold prompts keep their original icons. A custom mouse-and-keyboard
-bindings file keeps the gamepad pictures.
+In native keyboard mode, supported prompt labels use your active key bindings.
+Restart after editing bindings to refresh the displayed labels. Controller and
+legacy keyboard profiles, animated hold prompts, and keys without a supported
+label keep the original icons.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's

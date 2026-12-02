@@ -51,8 +51,10 @@ pub(crate) enum Kind {
 /// here since its root signature was last set.
 #[derive(Default)]
 pub(crate) struct RootArgs {
-    /// Root constants by parameter: the dwords set from offset 0.
+    /// Root constants by parameter: the dwords set from offset 0. Keep the
+    /// backing storage across root-signature changes in the same recording.
     constants: Vec<(u32, Vec<u32>)>,
+    active_constants: usize,
     /// Root views and one-view tables by parameter: kind and GPU address
     /// (or descriptor handle).
     views: Vec<(u32, Kind, u64)>,
@@ -62,7 +64,7 @@ impl RootArgs {
     /// Nothing is known any more (a root signature was set, or something
     /// else may have set arguments).
     pub(crate) fn clear(&mut self) {
-        self.constants.clear();
+        self.active_constants = 0;
         self.views.clear();
     }
 
@@ -70,7 +72,7 @@ impl RootArgs {
     /// held if so.
     pub(crate) fn constants(&mut self, param: u32, values: &[u32]) -> bool {
         count(CONSTANTS_ASKED);
-        match self.constants.iter_mut().find(|(p, _)| *p == param) {
+        match self.constants[..self.active_constants].iter_mut().find(|(p, _)| *p == param) {
             Some((_, held)) if held.as_slice() == values => {
                 count(CONSTANTS_LEFT_OUT);
                 false
@@ -81,7 +83,14 @@ impl RootArgs {
                 true
             }
             None => {
-                self.constants.push((param, values.to_vec()));
+                if let Some((key, held)) = self.constants.get_mut(self.active_constants) {
+                    *key = param;
+                    held.clear();
+                    held.extend_from_slice(values);
+                } else {
+                    self.constants.push((param, values.to_vec()));
+                }
+                self.active_constants += 1;
                 true
             }
         }
@@ -176,6 +185,7 @@ mod tests {
         assert!(held.view(1, Kind::Uav, 9));
         held.clear();
         assert!(held.constants(0, &[7]));
+        assert!(!held.constants(0, &[7]));
         assert!(held.view(1, Kind::Uav, 9));
     }
 

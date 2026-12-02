@@ -191,6 +191,13 @@ fn pad_key(key: &KeyState) -> u8 {
     }
 }
 
+/// Generic modifier bindings match either side; a side-specific binding does
+/// not match the other side. Windows keyboard readings can report either form.
+fn key_matches(actual: u8, wanted: u8) -> bool {
+    actual == wanted || matches!((actual, wanted),
+        (0xA0 | 0xA1, 0x10) | (0xA2 | 0xA3, 0x11) | (0xA4 | 0xA5, 0x12))
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -496,7 +503,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         return scale_key_sticks_live(state, false);
     }
     let on_key = |vk: u8| -> f32 {
-        if keys.iter().any(|k| pad_key(k) == vk) {
+        if keys.iter().any(|k| key_matches(pad_key(k), vk)) {
             1.0
         } else {
             0.0
@@ -511,7 +518,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let bound = mnk::bound_buttons();
     #[cfg(not(windows))]
     let bound: Option<Vec<(u8, u32)>> = None;
-    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key == vk));
+    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key_matches(vk, key)));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
@@ -521,7 +528,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
         // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
         // by their virtual key.
-        if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) { all | bit } else { all }
+        if keys.iter().any(|k| key_matches(pad_key(k), vk) || key_matches(k.virtual_key, vk)) { all | bit } else { all }
     });
     let (left_trigger, right_trigger, left_y) = if driving {
         (
@@ -1213,8 +1220,8 @@ pub fn uses_stock_key_prompts() -> bool {
 
 #[cfg(windows)]
 fn stock_key_prompts_for(mode: Controls, mnk: bool, native_mouse: bool, bindings_set: bool) -> bool {
-    // The launcher also supplies bindings.ini in native mouse mode. Only the legacy
-    // sampler consumes that profile in fallback_for_seat; the native path uses fallback_key.
+    // The legacy sampler uses a different mapping. Native mode combines file
+    // buttons and the stand-in pad, as reported by `prompt_keys`.
     !pads_only_for(mode, mnk) && (native_mouse || !bindings_set)
 }
 
@@ -1244,7 +1251,40 @@ pub fn key_prompts() -> bool {
 /// keyboard prompts; `None` while it is off or its file does not read.
 #[cfg(windows)]
 pub fn prompt_keys() -> Option<Vec<(darner_core::pad::PadControl, Vec<u8>)>> {
-    mnk::prompt_keys()
+    if native_mouse_enabled() {
+        mnk::bound_buttons().map(|buttons| native_prompt_keys(&buttons))
+    } else {
+        mnk::prompt_keys()
+    }
+}
+
+/// The native path takes buttons from the file, but its axes still use the
+/// stand-in pad. Include unsuppressed fallback buttons as secondary choices.
+#[cfg(any(windows, test))]
+fn native_prompt_keys(bound: &[(u8, u32)]) -> Vec<(PadControl, Vec<u8>)> {
+    use PadControl as C;
+    let buttons = [
+        (C::A, A), (C::B, B), (C::X, X), (C::Y, Y),
+        (C::LeftShoulder, LEFT_SHOULDER), (C::RightShoulder, RIGHT_SHOULDER),
+        (C::LeftStick, LEFT_STICK), (C::RightStick, RIGHT_STICK),
+        (C::Menu, MENU), (C::View, VIEW), (C::Up, UP), (C::Down, DOWN),
+        (C::Left, LEFT), (C::Right, RIGHT),
+    ];
+    let mut result: Vec<_> = buttons.into_iter().map(|(control, bit)| {
+        let mut keys: Vec<u8> = bound.iter().filter_map(|&(key, b)| {
+            (b == bit && key >= 0x08 && !matches!(key, 0x0E | 0x0F)).then_some(key)
+        }).collect();
+        keys.extend(FALLBACK_BUTTONS.iter().filter_map(|&(key, b)| {
+            (b == bit && !bound.iter().any(|&(k, _)| key_matches(key, k))).then_some(key)
+        }));
+        (control, keys)
+    }).collect();
+    result.extend([
+        C::LeftTrigger, C::RightTrigger, C::LeftStickUp, C::LeftStickDown,
+        C::LeftStickLeft, C::LeftStickRight, C::RightStickUp, C::RightStickDown,
+        C::RightStickLeft, C::RightStickRight,
+    ].into_iter().map(|control| (control, vec![fallback_key(control)])));
+    result
 }
 #[cfg(not(windows))]
 pub fn prompt_keys() -> Option<Vec<(darner_core::pad::PadControl, Vec<u8>)>> {
@@ -4442,6 +4482,29 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn native_prompt_map_matches_bound_buttons_and_fallback_axes() {
+        let map = native_prompt_keys(&[(b'F', Y), (0x10, A), (1, RIGHT_STICK), (0x0E, X)]);
+        let keys = |control| &map.iter().find(|(c, _)| *c == control).unwrap().1;
+        assert_eq!(keys(PadControl::Y)[0], b'F');
+        assert!(!keys(PadControl::LeftStick).contains(&b'F'));
+        assert!(!keys(PadControl::LeftStick).contains(&0xA0));
+        assert_eq!(keys(PadControl::A)[0], 0x10);
+        assert_eq!(keys(PadControl::LeftStickUp), &[b'W']);
+        assert_eq!(keys(PadControl::RightTrigger), &[fallback_key(PadControl::RightTrigger)]);
+        assert!(!keys(PadControl::RightStick).contains(&1));
+        assert!(!keys(PadControl::X).contains(&0x0E));
+    }
+
+    #[test]
+    fn generic_modifiers_match_either_side_but_sided_bindings_stay_sided() {
+        assert!(key_matches(0xA0, 0x10));
+        assert!(key_matches(0xA1, 0x10));
+        assert!(key_matches(0xA3, 0x11));
+        assert!(!key_matches(0xA1, 0xA0));
+        assert!(!key_matches(0x10, 0xA0));
+    }
 
     fn keys_pad() -> PadState {
         PadState { buttons: 7, left_trigger: 1.0, right_trigger: 1.0, left_x: 1.0, left_y: -1.0, right_x: 1.0, right_y: 1.0 }

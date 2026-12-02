@@ -881,6 +881,10 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
         return;
     }
+    if let Some(keys) = darner_hle::modules::gameinput::prompt_keys() {
+        let _ = darner_game::prompts::use_bound_keys(keys);
+        println!("prompts        binding labels are fixed at startup; restart after editing bindings");
+    }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
     match unsafe { darner_game::prompts::hook::install(image, build.key_prompts) } {

@@ -152,9 +152,15 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
-        0x10 | 0xA0 | 0xA1 => "Shift",
-        0x11 | 0xA2 | 0xA3 => "Ctrl",
-        0x12 | 0xA4 | 0xA5 => "Alt",
+        0x10 => "Shift",
+        0xA0 => "LShift",
+        0xA1 => "RShift",
+        0x11 => "Ctrl",
+        0xA2 => "LCtrl",
+        0xA3 => "RCtrl",
+        0x12 => "Alt",
+        0xA4 => "LAlt",
+        0xA5 => "RAlt",
         VK_ESCAPE => "Esc",
         0x20 => "Space",
         VK_LEFT => "\u{2190}",
@@ -972,6 +978,9 @@ mod tests {
         }
         assert_eq!(key_label(0x1B), Some("Esc"));
         assert_eq!(key_label(b'Q'), Some("Q"));
+        assert_eq!(key_label(0xA0), Some("LShift"));
+        assert_eq!(key_label(0xA1), Some("RShift"));
+        assert_eq!(key_label(0x11), Some("Ctrl"));
         assert_eq!(key_label(0x70), None);
     }
 

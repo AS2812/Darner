@@ -655,10 +655,11 @@ const SETTINGS_VERSION: u32 = 2;
 const SETTINGS_VERSION_KEY: &str = "DARNER_MENU_SETTINGS_VERSION";
 /// The player's own choices, which the one-time question never offers to remove: the
 /// picture (resolution, DLSS, ray tracing, frame generation, preset, texture quality, the
-/// video memory limit), the look (ambient light rows), controls and the stats panel. Every
-/// other `DARNER_...` line in the file is an engine switch: set by hand from the list of
-/// switches, saved by an older menu's advanced rows, or left by an older build. Those are
-/// what the question offers to remove, so the build's own defaults (the ones tested) apply.
+/// video memory limit), the display (tearing off, which asks for the next refresh), the
+/// look (ambient light rows), controls and the stats panel. Every other `DARNER_...` line
+/// in the file is an engine switch: set by hand from the list of switches, saved by an
+/// older menu's advanced rows, or left by an older build. Those are what the question
+/// offers to remove, so the build's own defaults (the ones tested) apply.
 fn players_own(key: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "DARNER_MENU_",
@@ -674,6 +675,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_ADVISOR",
         "DARNER_FPS_LINE",
         "DARNER_FULLSCREEN",
+        "DARNER_TEARING",
         "DARNER_CONTROLS",
         "DARNER_NATIVE_MOUSE",
         "DARNER_VEHICLE_AUTO_CENTER",
@@ -2002,16 +2004,21 @@ mod tests {
     /// keeps every other line; a file of this version is left as it is.
     #[test]
     fn an_older_settings_file_loses_its_engine_switches_once() {
-        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\n";
+        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_TEARING=0\r\n";
         let (new, gone) = migrated(old).unwrap();
         assert_eq!(
             new,
-            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
+            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_TEARING=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
         );
         assert_eq!(gone, ["DARNER_ALIAS_TARGETS=0", "DARNER_TEX_PARK=", "DARNER_RELAY=2"]);
         assert!(migrated(&new).is_none());
         // Set by hand again afterwards: the player's line stays.
         assert!(migrated(&format!("{new}DARNER_ALIAS_TARGETS=0\r\n")).is_none());
+        // Tearing off is the player's display choice, not an engine switch (#80): a
+        // pre-v2 file keeps it in place, and a file already at this version is left
+        // as it is (the backup is not restored, the active file is not touched).
+        let (kept, held) = migrated("DARNER_MENU_SETTINGS_VERSION=1\r\nDARNER_TEARING=0\r\nDARNER_THIN=1\r\n").unwrap();
+        assert_eq!((kept.as_str(), held), ("DARNER_TEARING=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", vec!["DARNER_THIN=1".to_owned()]));
         // A file of version 1 (the test build's question) is asked once more: the rule is wider now.
         let (again, more) = migrated("DARNER_MENU_SETTINGS_VERSION=1\r\nDARNER_THIN=1\r\nDARNER_MENU_RT=off\r\n").unwrap();
         assert_eq!((again.as_str(), more), ("DARNER_MENU_RT=off\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", vec!["DARNER_THIN=1".to_owned()]));

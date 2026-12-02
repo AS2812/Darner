@@ -685,10 +685,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // worker at the lowest priority behind a title that keeps
                 // every core busy kept it there for seconds.)
                 let began = Instant::now();
+                let trace_wait = critical_wait_begin(frame);
                 if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
                     boost(p, true);
                 }
                 p.make();
+                critical_wait_end(frame, trace_wait);
                 if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
                     boost(p, false);
                 }
@@ -1169,6 +1171,89 @@ fn since_epoch_us() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
+/// Opt-in observation only: time covered by one or more critical waits, not
+/// the sum of recording threads' waits. No effect on budgets or queue order.
+#[derive(Default)]
+struct CriticalWaits {
+    active: u64,
+    peak: u64,
+    starts: u64,
+    first_frame: u64,
+    last_frame: u64,
+    window_start: u64,
+    last_at: u64,
+    union_us: u64,
+    total_us: u64,
+}
+
+impl CriticalWaits {
+    fn account(&mut self, now: u64, frame: u64) {
+        if self.starts == 0 && self.union_us == 0 {
+            self.window_start = now;
+            self.first_frame = frame;
+            self.last_frame = frame;
+        } else {
+            self.first_frame = self.first_frame.min(frame);
+            self.last_frame = self.last_frame.max(frame);
+        }
+        if self.active != 0 {
+            let elapsed = now.saturating_sub(self.last_at);
+            self.union_us = self.union_us.saturating_add(elapsed);
+            self.total_us = self.total_us.saturating_add(elapsed);
+        }
+        self.last_at = now;
+    }
+
+    fn begin(&mut self, now: u64, frame: u64) {
+        self.account(now, frame);
+        self.active += 1;
+        self.starts += 1;
+        self.peak = self.peak.max(self.active);
+    }
+
+    fn end(&mut self, now: u64, frame: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64, u64)> {
+        self.account(now, frame);
+        self.active -= 1;
+        if self.active != 0 || self.union_us < 500_000 {
+            return None;
+        }
+        let summary = (self.window_start, now, self.first_frame, self.last_frame,
+            self.union_us, self.total_us, self.starts, self.peak);
+        self.union_us = 0;
+        self.starts = 0;
+        self.peak = self.active;
+        Some(summary)
+    }
+}
+
+static CRITICAL_WAITS: Mutex<CriticalWaits> = Mutex::new(CriticalWaits {
+    active: 0, peak: 0, starts: 0, first_frame: 0, last_frame: 0,
+    window_start: 0, last_at: 0, union_us: 0, total_us: 0,
+});
+
+fn critical_wait_begin(frame: u64) -> bool {
+    if crate::asked_for!("DARNER_PIPELINE_WAIT_TRACE") {
+        let mut waits = CRITICAL_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits.begin(since_epoch_us(), frame);
+        true
+    } else {
+        false
+    }
+}
+
+fn critical_wait_end(frame: u64, enabled: bool) {
+    if enabled {
+        let summary = {
+            let mut waits = CRITICAL_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+            waits.end(since_epoch_us(), frame)
+        };
+        if let Some((start_us, end_us, first_frame, last_frame, union_us, total_us, starts, peak)) = summary {
+            tracing::info!(start_us, end_us, first_frame, last_frame, union_us, total_us, starts, peak,
+                "critical pipeline waits (wall-clock union; times from pipeline epoch)");
+        }
+    }
+}
+
 /// A frame reached our window.
 pub(crate) fn presented() {
     if held_limit().is_some() {
@@ -1490,7 +1575,9 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     if waited_first() && p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.expedited.load(Ordering::Relaxed) {
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).expedite(p);
     }
+    let trace_wait = screen && critical_wait_begin(frame);
     let timed_out = wait_for_pipeline(p, started, left);
+    critical_wait_end(frame, trace_wait);
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() && !keep_up(p) {
         boost(p, false);
     }
@@ -2312,6 +2399,21 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn critical_wait_trace_counts_union_across_frames() {
+        let mut waits = CriticalWaits::default();
+        waits.begin(0, 10);
+        waits.begin(100_000, 11);
+        assert!(waits.end(300_000, 10).is_none());
+        assert!(waits.end(400_000, 11).is_none());
+        waits.begin(600_000, 12);
+        let summary = waits.end(800_000, 12).unwrap();
+        assert_eq!(summary, (0, 800_000, 10, 12, 600_000, 600_000, 3, 2));
+        waits.begin(900_000, 13);
+        assert_eq!(waits.end(1_400_000, 13).unwrap(),
+            (900_000, 1_400_000, 13, 13, 500_000, 1_100_000, 1, 1));
+    }
 
     #[test]
     fn a_late_draw_cannot_reopen_the_next_frames_pipeline_wait_budget() {

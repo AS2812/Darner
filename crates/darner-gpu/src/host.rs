@@ -7993,6 +7993,7 @@ pub use menu::{settings_pad_capture, settings_pad_key};
 mod pace;
 mod panel;
 mod overlay;
+mod ui_output;
 mod specs;
 pub(crate) mod place;
 mod pacing;
@@ -16990,7 +16991,7 @@ mod present_aside {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-    use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, IDXGISwapChain3};
+    use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain3};
     use windows::core::Interface;
 
     /// What the thread copies into the back buffer before it presents (`DARNER_PRESENT_QUEUE`).
@@ -17028,6 +17029,9 @@ mod present_aside {
         busy: bool,
         /// A present that may tear was refused: the rest of the run presents at the next refresh.
         refused: bool,
+        /// A present for the next refresh was refused: presents go at once again
+        /// for the rest of the run, as before it was asked.
+        vsync_refused: bool,
     }
 
     static STATE: (Mutex<Option<State>>, Condvar) = (Mutex::new(None), Condvar::new());
@@ -17262,9 +17266,10 @@ mod present_aside {
         }
     }
 
-    /// Waits until the present handed over last has returned. Whether a present that may tear
-    /// was refused since the last call.
-    pub(super) fn wait() -> bool {
+    /// Waits until the present handed over last has returned. Whether a present that
+    /// may tear, and whether a present for the next refresh, was refused since the
+    /// last call.
+    pub(super) fn wait() -> (bool, bool) {
         let began = trace_to().map(|_| stamp());
         let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -17273,7 +17278,9 @@ mod present_aside {
                 if let Some(began) = began {
                     WAITED.fetch_add(stamp() - began, std::sync::atomic::Ordering::Relaxed);
                 }
-                return std::mem::take(&mut state.refused);
+                // The v-sync answer is kept in the state: the thread that presents
+                // reads it for the next job, so it is copied, not taken.
+                return (std::mem::take(&mut state.refused), state.vsync_refused);
             }
             s = STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
         }
@@ -17300,7 +17307,7 @@ mod present_aside {
             THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
         });
         if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
-            present(&job, &mut Pace::default());
+            let _ = present(&job, &mut Pace::default(), false);
             return;
         }
         let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -17342,8 +17349,9 @@ mod present_aside {
         Ok(())
     }
 
-    /// The present itself; whether one that may tear was refused (and made again without).
-    fn present(job: &Job, pace: &mut Pace) -> bool {
+    /// The present itself: whether a present that may tear, and whether a present
+    /// for the next refresh, was refused (and made again without it).
+    fn present(job: &Job, pace: &mut Pace, vsync_refused: bool) -> (bool, bool) {
         let began = trace_to().map(|_| stamp());
         if let Some(c) = &job.copy {
             let copied = copy_in(&job.chain, c);
@@ -17361,8 +17369,10 @@ mod present_aside {
         }
         let paced = pace.wait(&job.chain, job.scene);
         let called = began.map(|_| stamp());
+        let vsync_unavailable = vsync_refused || !crate::streamline::present_vsync_available();
+        let (interval, flags) = super::present_args(job.tearing, paced, vsync_unavailable);
         // SAFETY: the swap chain's own call, by the one thread that uses it now.
-        let shown = unsafe { job.chain.Present(0, if job.tearing && !paced { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+        let shown = unsafe { job.chain.Present(interval, flags) };
         pace.presented();
         if let (Some(began), Some(called)) = (began, called) {
             let returned = stamp();
@@ -17381,11 +17391,25 @@ mod present_aside {
             ]);
         }
         let mut refused = false;
+        let mut vsync_now = false;
         if shown.is_err() && job.tearing {
-            tracing::warn!(code = %shown, frame = job.frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+            tracing::warn!(code = %shown, frame = job.frame, "a present with allow-tearing was refused; retrying without the flag");
+            let (interval, flags) = super::present_args(false, paced, vsync_unavailable);
+            // SAFETY: as above.
+            let retried = unsafe { job.chain.Present(interval, flags) };
+            refused = true;
+            if interval == 1 && super::vsync_rejected(retried) {
+                vsync_now = true;
+                tracing::warn!(code = %retried, frame = job.frame, "a present for the next refresh was refused; presenting at once for the rest of the run");
+                // SAFETY: as above.
+                let _ = unsafe { job.chain.Present(0, DXGI_PRESENT(0)) };
+            }
+        } else if interval == 1 && super::vsync_rejected(shown) {
+            // Tearing was off and no pace had waited, so sync interval 1 was asked.
+            vsync_now = true;
+            tracing::warn!(code = %shown, frame = job.frame, "a present for the next refresh was refused; presenting at once for the rest of the run");
             // SAFETY: as above.
             let _ = unsafe { job.chain.Present(0, DXGI_PRESENT(0)) };
-            refused = true;
         } else if shown.is_err() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(code = %shown, frame = job.frame, "a present was refused (logged once)"));
@@ -17394,31 +17418,33 @@ mod present_aside {
             // SAFETY: the queue's own fence; the copy and the present are before it.
             let _ = unsafe { c.queue.Signal(&c.ran, c.at) };
         }
-        refused
+        (refused, vsync_now)
     }
 
     fn run() {
         crate::cores::keep_on_fast_cores("darner-present");
         let mut pace = Pace::default();
         loop {
-            let job = {
+            let (job, vsync_refused) = {
                 let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(job) = s.get_or_insert_with(State::default).job.take() {
-                        break job;
+                    let state = s.get_or_insert_with(State::default);
+                    if let Some(job) = state.job.take() {
+                        break (job, state.vsync_refused);
                     }
                     s = STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let refused = {
+            let (refused, vsync_now) = {
                 let _showing = crate::timeline::span("the host's Present, on its own thread");
-                present(&job, &mut pace)
+                present(&job, &mut pace, vsync_refused)
             };
             drop(job);
             let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
             let state = s.get_or_insert_with(State::default);
             state.busy = false;
             state.refused |= refused;
+            state.vsync_refused |= vsync_now;
             drop(s);
             STATE.1.notify_all();
         }
@@ -17637,6 +17663,8 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// A larger, optional overlay output was refused by DXGI this run.
+    ui_output_refused: bool,
     /// Its back buffers ([`swap_buffers_for`]).
     buffers: u32,
     copy: HostList,
@@ -17662,6 +17690,9 @@ struct Presenter {
     tearing: bool,
     /// Presents ask for that; off for the rest of the run once one such present is refused.
     presents_tearing: bool,
+    /// A present for the next refresh (sync interval 1, [`present_args`]) was refused:
+    /// presents go at once again for the rest of the run, as before it was asked.
+    vsync_refused: bool,
     /// A refused present was logged.
     present_refused: bool,
     /// The swap chain's own queue (`DARNER_PRESENT_QUEUE=1`), if it was made on one.
@@ -17693,6 +17724,8 @@ impl Presenter {
         let issued = Instant::now();
         // (The benchmark record times the host's Present call.)
         let call_began = crate::bench::get().map(|_| Instant::now());
+        let vsync_unavailable = self.vsync_refused || !crate::streamline::present_vsync_available();
+        let (interval, flags) = present_args(self.presents_tearing, false, vsync_unavailable);
         let shown = match (self.own.as_mut(), own) {
             (Some(theirs), Some((queue, back))) => {
                 theirs.hand(queue, &self.swap_chain, back, self.presents_tearing, frame);
@@ -17702,15 +17735,33 @@ impl Presenter {
                 present_aside::hand(self.swap_chain.clone(), self.presents_tearing, frame);
                 windows::core::HRESULT(0)
             }
-            // SAFETY: our own live swap chain, under the presenter's lock.
-            _ => unsafe { self.swap_chain.Present(0, if self.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) },
+            _ => {
+                // SAFETY: our own live swap chain, under the presenter's lock.
+                unsafe { self.swap_chain.Present(interval, flags) }
+            }
         };
         let mut retry = None;
         if shown.is_err() && self.presents_tearing {
             // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
-            // were not shown. The rest of the run presents at the next refresh.
-            tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+            // were not shown. The rest of the run presents without the flag.
+            tracing::warn!(code = %shown, frame, "a present with allow-tearing was refused; retrying without the flag");
             self.presents_tearing = false;
+            let (interval, flags) = present_args(false, false, vsync_unavailable);
+            // SAFETY: as above.
+            let retried = unsafe { self.swap_chain.Present(interval, flags) };
+            retry = Some(retried.0);
+            if interval == 1 && vsync_rejected(retried) {
+                // The next refresh was refused too (a proxy the SDK does not pace to
+                // it): this frame is shown at once, and the rest as before it was asked.
+                self.vsync_refused = true;
+                tracing::warn!(code = %retried, frame, "a present for the next refresh was refused; presenting at once for the rest of the run");
+                // SAFETY: as above.
+                retry = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0);
+            }
+        } else if interval == 1 && vsync_rejected(shown) {
+            // Tearing was off, so sync interval 1 was asked, and it was refused.
+            self.vsync_refused = true;
+            tracing::warn!(code = %shown, frame, "a present for the next refresh was refused; presenting at once for the rest of the run");
             // SAFETY: as above.
             retry = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0);
         } else if shown.is_err() && !self.present_refused {
@@ -17754,6 +17805,15 @@ impl Presenter {
 /// each frame wait for a refresh with two buffers: frame times rounded up to whole refreshes,
 /// about 2 fps fewer than the same window behind another (2026-11-28). On a G-SYNC or FreeSync
 /// screen nothing tears; on others a frame may.
+///
+/// `DARNER_TEARING=0` is a request for the next refresh, not only a cleared flag (#80):
+/// every present then asks for it with sync interval 1 ([`present_args`]), on a plain
+/// swap chain and on Streamline's and FidelityFX's proxy swap chains alike. Those SDKs
+/// own frame pacing on their presents, and 1 is how each documents the request (Streamline
+/// 2.14.16's DLSS-G guide, section 22: sync interval 0 is vsync off, 1 is vsync on, and
+/// only where its build supports it; FidelityFX's swap chain paces presents to the
+/// refresh when vsync is on). Until Streamline reports support, its DLSS-G presents use
+/// interval 0. A present that refuses 1 as unsupported or invalid retries with 0.
 fn tearing(factory: &IDXGIFactory2) -> bool {
     if std::env::var("DARNER_TEARING").is_ok_and(|v| v.trim() == "0") {
         return false;
@@ -17774,6 +17834,57 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
 /// The swap chain's flags for [`tearing`].
 fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+}
+
+/// The arguments of one `Present` call: the sync interval and the flags.
+///
+/// A present that may tear is shown at once (`DXGI_PRESENT_ALLOW_TEARING` with sync
+/// interval 0). Without tearing, sync interval 1 asks for the next vertical blank:
+/// `DARNER_TEARING=0` only cleared the tearing flags before (#80), without explicitly
+/// requesting a vertical blank. A paced present
+/// of `present_aside` has already waited for its refresh ([`present_aside::Pace::wait`]),
+/// and a sync interval of 1 would wait for one more, so it keeps 0. Once a present of
+/// sync interval 1 has been refused (`vsync_refused`), 1 is not asked again and the
+/// presents go as they did before it was asked.
+fn present_args(tearing: bool, paced: bool, vsync_unavailable: bool) -> (u32, DXGI_PRESENT) {
+    if paced {
+        (0, DXGI_PRESENT(0))
+    } else if tearing {
+        (0, DXGI_PRESENT_ALLOW_TEARING)
+    } else if vsync_unavailable {
+        (0, DXGI_PRESENT(0))
+    } else {
+        (1, DXGI_PRESENT(0))
+    }
+}
+
+fn vsync_rejected(code: windows::core::HRESULT) -> bool {
+    use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
+    matches!(code, DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG | E_NOTIMPL)
+}
+
+#[cfg(test)]
+mod present_args_tests {
+    use super::*;
+
+    #[test]
+    fn tearing_off_asks_for_the_next_refresh_unless_a_pace_already_waited() {
+        // A present that may tear: shown at once.
+        assert_eq!(present_args(true, false, false), (0, DXGI_PRESENT_ALLOW_TEARING));
+        // Paced: the pace waited for its refresh and the present cannot tear, so it is
+        // shown at once in that refresh (a sync interval of 1 would wait for one more).
+        assert_eq!(present_args(true, true, false), (0, DXGI_PRESENT(0)));
+        // Tearing off: the next vertical blank.
+        assert_eq!(present_args(false, false, false), (1, DXGI_PRESENT(0)));
+        // Tearing off and paced: as above, the refresh is already waited for.
+        assert_eq!(present_args(false, true, false), (0, DXGI_PRESENT(0)));
+        // V-sync refused once: shown at once again, for the rest of the run.
+        assert_eq!(present_args(false, false, true), (0, DXGI_PRESENT(0)));
+        // Tearing on is unchanged by a v-sync refusal.
+        assert_eq!(present_args(true, false, true), (0, DXGI_PRESENT_ALLOW_TEARING));
+        assert!(vsync_rejected(DXGI_ERROR_INVALID_CALL));
+        assert!(!vsync_rejected(DXGI_ERROR_DEVICE_REMOVED));
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -18737,8 +18848,14 @@ impl Host {
             p.show(held, None, None);
         }
         // The present handed to its own thread has returned before the swap chain is touched again.
-        if present_aside::on() && present_aside::wait() {
-            p.presents_tearing = false;
+        if present_aside::on() {
+            let (refused, vsync_refused) = present_aside::wait();
+            if refused {
+                p.presents_tearing = false;
+            }
+            if vsync_refused {
+                p.vsync_refused = true;
+            }
         }
         if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
             let made = if composer_aside_on() {
@@ -18760,6 +18877,16 @@ impl Host {
                 }
             }
         }
+        let title_size = (width, height);
+        let enable_ui_output = ui_output::enabled()
+            && !p.ui_output_refused
+            && !crate::streamline::framegen_live()
+            && base_view.is_some();
+        let (mut width, mut height) = if enable_ui_output {
+            ui_output::size(p.hwnd, title_size, (p.width, p.height))
+        } else {
+            title_size
+        };
         let buffers = swap_buffers_for(swap_buffers_switch(), crate::streamline::fsr::live_swap_chain(), crate::streamline::framegen_asked());
         if (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
             // Presents sent ahead hold back buffers until they have run.
@@ -18791,8 +18918,17 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain not resized");
-                    return None;
+                    if (width, height) == title_size {
+                        tracing::warn!(error = %e, width, height, "swap chain not resized");
+                        return None;
+                    }
+                    p.ui_output_refused = true;
+                    tracing::warn!(error = %e, width, height, "native UI output resize refused; using the title's output size");
+                    (width, height) = title_size;
+                    if (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
+                        // The next present retries the title size after the ordinary resize backoff.
+                        return None;
+                    }
                 }
             }
         }
@@ -18807,9 +18943,20 @@ impl Host {
                 }
             }
         }
-        if single.is_some() && p.single.is_none() {
+        // A scaled, whole base plane uses the unclamped shader rather than
+        // CopyResource, which requires matching dimensions. That also keeps a
+        // missing interface plane from changing the swap chain size.
+        let native_ui_output = (width, height) != title_size;
+        let single = if native_ui_output && planes.is_none() { base_view } else { single };
+        if single.is_some() && p.single.as_ref().is_none_or(|c| c.format() != format) {
             match crate::compose::Composer::single(self, format) {
                 Ok(c) => p.single = Some(c),
+                Err(e) if native_ui_output => {
+                    p.ui_output_refused = true;
+                    tracing::warn!(error = %e, "native UI output needs a single-plane composer; using the title's output size");
+                    drop(presentation);
+                    return self.present_placed(texture, state_u32, overlay, placement, frame, video);
+                }
                 // The plane cannot be copied into this swap chain.
                 Err(e) => {
                     tracing::warn!(error = %e, format = desc.Format.0, "cannot present this format without the compositor");
@@ -19186,7 +19333,7 @@ impl Host {
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
         if present_aside::on() {
-            present_aside::wait();
+            let _ = present_aside::wait();
         }
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
     }
@@ -19334,6 +19481,7 @@ impl Host {
                 width,
                 height,
                 format,
+                ui_output_refused: false,
                 buffers: BUFFERS,
                 copy,
                 ahead: Vec::new(),
@@ -19347,6 +19495,7 @@ impl Host {
                 menu: menu::Menu::new(),
                 tearing,
                 presents_tearing: tearing,
+                vsync_refused: false,
                 present_refused: false,
                 own,
                 smooth: smooth::on().then(|| {
@@ -22972,4 +23121,3 @@ void main(uint3 tid : SV_DispatchThreadID) {
         );
     }
 }
-
