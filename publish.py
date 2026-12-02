@@ -9,6 +9,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+from relay import Relay
+
 API = "https://api.github.com/repos/tyr0nsur/Darner"
 
 
@@ -108,9 +110,18 @@ def update_assets(record, release):
         declared = f"sha256:{asset['sha256']}" if asset.get("sha256") else None
         if declared and current and current["size"] == asset["size"] and current.get("digest") == declared:
             continue
-        data, digest = download(record["tag"], asset)
+        if asset.get("message"):
+            setting = os.environ.get("MIRROR_MESSAGE_RELAY")
+            if not setting:
+                raise RuntimeError("The announcement relay credential is missing")
+            data = Relay(json.loads(setting)).download(record, asset)
+            digest = declared
+        else:
+            data, digest = download(record["tag"], asset)
         if current and current["size"] == len(data) and current.get("digest") == digest:
             continue
+        if current and asset.get("message") and current["state"] == "uploaded":
+            raise ValueError(f"{name} already exists with a different checksum")
         if current:
             request(f"releases/assets/{current['id']}", "DELETE")
         upload = release["upload_url"].split("{", 1)[0] + "?" + urlencode({"name": name})

@@ -25,3 +25,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           MIRROR_DOWNLOAD_BASE: ${{ secrets.MIRROR_DOWNLOAD_BASE }}
+          MIRROR_MESSAGE_RELAY: ${{ secrets.MIRROR_MESSAGE_RELAY }}
