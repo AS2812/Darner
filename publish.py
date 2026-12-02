@@ -3,12 +3,39 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 API = "https://api.github.com/repos/tyr0nsur/Darner"
+
+
+class ApiError(RuntimeError):
+    def __init__(self, method, status, details):
+        self.status = status
+        super().__init__(f"GitHub rejected {method} ({status}){details}")
+
+
+def validation_details(error):
+    # Limit the log to structured field/code identifiers. A validation message
+    # can include the submitted release content or an external download URL.
+    try:
+        payload = json.load(error)
+    except (ValueError, OSError):
+        return ""
+    if not isinstance(payload, dict) or not isinstance(payload.get("errors"), list):
+        return ""
+    problems = []
+    for item in payload["errors"][:8]:
+        if not isinstance(item, dict):
+            continue
+        identifiers = [item.get(key, "") for key in ("resource", "field", "code")]
+        if all(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_]*", value) for value in identifiers):
+            problems.append("/".join(value for value in identifiers if value))
+    summary = ", ".join(problem for problem in problems if problem)
+    return f": {summary}" if summary else ""
 
 
 class SameOriginRedirect(HTTPRedirectHandler):
@@ -39,7 +66,7 @@ def request(path, method="GET", body=None, raw=None):
             result = response.read()
             return json.loads(result) if result else None, response.headers.get("Link", "")
     except HTTPError as error:
-        raise RuntimeError(f"GitHub rejected {method} ({error.code})") from None
+        raise ApiError(method, error.code, validation_details(error)) from None
 
 
 def pages(path):
@@ -94,30 +121,63 @@ def update_assets(record, release):
     # A migrated release may retain metadata while its files stay on the mirror.
 
 
+def published_release(tag):
+    try:
+        release, _ = request(f"releases/tags/{quote(tag, safe='')}")
+    except ApiError as error:
+        if error.status != 404:
+            raise
+        return None
+    if release["tag_name"] != tag:
+        raise ValueError(f"GitHub returned a different release for {tag}")
+    return None if release["draft"] else release
+
+
+def apply_release(record, release, latest):
+    update_assets(record, release)
+    changes = {key: record[key] for key in ("name", "body", "prerelease") if release[key] != record[key]}
+    if release["draft"]:
+        changes["draft"] = False
+        changes["make_latest"] = "true" if record["tag"] == latest else "false"
+    elif changes.get("prerelease") is False and record["tag"] == latest:
+        changes["make_latest"] = "true"
+    if changes:
+        request(f"releases/{release['id']}", "PATCH", changes)
+
+
 def publish():
     records = json.loads(Path("releases.json").read_text(encoding="utf-8"))["releases"]
-    existing = {release["tag_name"]: release for release in pages("releases")}
-    official = {record["tag"] for record in records}
     stable = [record["tag"] for record in records if not record["prerelease"]]
     latest = stable[-1] if stable else None
+    existing = {}
+    for release in pages("releases"):
+        tag = release["tag_name"]
+        selected = existing.get(tag)
+        # Keep the published release regardless of API ordering. Otherwise
+        # resume one draft consistently across runs.
+        if selected is None or (release["draft"], release["id"]) < (selected["draft"], selected["id"]):
+            existing[tag] = release
+
     for record in records:
         tag = record["tag"]
         release = existing.get(tag)
-        if not release:
-            former = next((value for key, value in existing.items()
-                           if key.endswith("/" + tag) and key not in official), None)
-            release = former
-        desired = {"tag_name": tag, "name": record["name"], "body": record["body"],
-                   "prerelease": record["prerelease"]}
-        if not release:
-            release, _ = request("releases", "POST", {**desired, "draft": True})
-        update_assets(record, release)
-        changes = {key: value for key, value in desired.items() if release[key] != value}
-        if release["draft"]:
-            changes["draft"] = False
-        if changes:
-            changes["make_latest"] = "true" if tag == latest else "false"
-            request(f"releases/{release['id']}", "PATCH", changes)
+        if release is None or release["draft"]:
+            release = published_release(tag) or release
+        if release is None:
+            # GitHub can create a missing tag at main when a draft is published.
+            # Wait for the mirrored tag to be visible before creating a release.
+            request(f"git/ref/tags/{quote(tag, safe='/')}")
+            desired = {key: record[key] for key in ("name", "body", "prerelease")}
+            release, _ = request("releases", "POST", {"tag_name": tag, **desired, "draft": True})
+        try:
+            apply_release(record, release, latest)
+        except ApiError as error:
+            if not release["draft"] or error.status != 422:
+                raise
+            published = published_release(tag)
+            if published is None:
+                raise
+            apply_release(record, published, latest)
     print(f"Synchronized {len(records)} releases")
 
 
