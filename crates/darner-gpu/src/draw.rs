@@ -261,6 +261,45 @@ impl SameEntryCache {
     }
 }
 
+/// Whether the reflections' miss program for opaque surfaces is left out, `keep` being what
+/// `DARNER_RAYMISS_KEEP` asked (`None`: unset) and `estimated` whether the reflection stand-in
+/// follows the program with `DARNER_RAYMISS_ESTIMATED=1` (`DARNER_AMBIENT_SPECULAR` set,
+/// `crate::ambient::specular_on`, and `crate::ambient::on(Role::Miss)`; asked only when `keep` is
+/// unset and the title's rays find nothing).
+///
+/// Left out with ray tracing off, what its rays did not resolve holds earlier frames' bytes, and
+/// the reflections feed them back frame after frame (the half-size reflection image is resolved
+/// from the frame before): colour noise over a convex mirror and glowing blue patches on a cell
+/// floor (a fork's frame capture, 2026-11-29, RTX 4070 Ti SUPER, Series S). It is left out for the
+/// sky's light it gives each ray, a white grain on floors at a grazing angle (2026-11-27, the
+/// house's parquet); with the stand-in that light is replaced by the estimate along the reflected
+/// direction, and the fork's run with it kept had clean floors, mirror and glass. Port of
+/// BaRian29's fork commit 5c212d21b (fork PR #3580), where it was on whenever the stand-in was.
+fn miss_left_out(keep: Option<bool>, estimated: impl FnOnce() -> bool) -> bool {
+    match keep {
+        Some(keep) => !keep,
+        None => !crate::pipeline::rays_found() && !estimated(),
+    }
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::miss_left_out;
+
+    #[test]
+    fn an_explicit_keep_decides_and_the_estimate_is_not_asked() {
+        assert!(!miss_left_out(Some(true), || panic!("not asked")));
+        assert!(miss_left_out(Some(false), || panic!("not asked")));
+    }
+
+    #[test]
+    fn unset_the_estimate_runs_the_program_with_ray_tracing_off() {
+        // The tests run with no ray tracing: the title's rays find nothing.
+        assert!(miss_left_out(None, || false));
+        assert!(!miss_left_out(None, || true));
+    }
+}
+
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
 /// textures referenced by a decoration bake draw (`DARNER_BAKE_SOURCES=0`: off).
 fn bake_sources_on() -> bool {
@@ -5561,13 +5600,18 @@ impl State {
     /// With ray tracing on (software or hardware), a ray that reaches it missed for real: it
     /// runs, so windows and glass that face the sky show the sky, not black (RTX 2080 Ti,
     /// 2026-12-02). `DARNER_RAYMISS_KEEP=1` runs it always, `0` never.
+    ///
+    /// `DARNER_RAYMISS_ESTIMATED=1` (off by default) runs it with ray tracing off too, while the
+    /// reflection stand-in follows it ([`miss_left_out`]).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
-            && !ASKED
-                .get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0"))
-                .unwrap_or_else(crate::pipeline::rays_found)
+            && miss_left_out(*ASKED.get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0")), || {
+                crate::asked_for!("DARNER_RAYMISS_ESTIMATED")
+                    && crate::ambient::specular_on()
+                    && crate::ambient::on(crate::ambient::Role::Miss)
+            })
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
