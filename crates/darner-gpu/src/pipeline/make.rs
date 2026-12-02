@@ -412,6 +412,10 @@ impl Pending {
         &self.key
     }
 
+    fn mesh_graphics(&self) -> bool {
+        self.graphics.is_some() && self.shaders.iter().any(|s| s.stage == "mesh")
+    }
+
     /// Whether it goes to the screen list and waits up to the screen's
     /// budget.
     fn waits_as_screen(&self) -> bool {
@@ -714,8 +718,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 /// A draw or dispatch asked for `p` for the first time: noted for the next
-/// launch's early list, and, when it is new to that list and not made yet,
-/// its siblings are queued ahead ([`warm_siblings`]).
+/// launch's early list, and its siblings are queued ahead ([`warm_siblings`]).
 fn first_use(p: &Arc<Pending>) {
     if p.sibling.load(Ordering::Relaxed) {
         SIBLINGS_ASKED.fetch_add(1, Ordering::Relaxed);
@@ -723,9 +726,8 @@ fn first_use(p: &Arc<Pending>) {
             SIBLINGS_READY.fetch_add(1, Ordering::Relaxed);
         }
     }
-    if super::library::note_used(&p.key) && p.made.get().is_none() {
-        warm_siblings(p);
-    }
+    super::library::note_used(&p.key);
+    warm_siblings(p);
 }
 
 /// `DARNER_RT_BIG_ASIDE=<bytes>` (off unless given), with hardware ray tracing: dispatches of
@@ -993,8 +995,7 @@ fn siblings_of(p: &Arc<Pending>, family: &[std::sync::Weak<Pending>], most: usiz
         .collect()
 }
 
-/// Predictive warming: a draw asked for `p`, a pipeline no run drew with
-/// before, and it is not made. The title creates a material's pipelines with
+/// Predictive warming: a draw first asked for `p`. The title creates a material's pipelines with
 /// its other states (another pass, blend or target) well before it draws
 /// with them, but they are made only at their first draw: a camera cut to a
 /// character or a place not seen yet brought each of them in turn, a frame
@@ -1079,6 +1080,28 @@ fn prefetch() {
 pub(crate) fn early(p: &Arc<Pending>) {
     prefetch();
     early_start(p);
+    if p.left_out.is_none()
+        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        && p.mesh_graphics()
+        && mesh_ahead()
+        && workers()
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.push_mesh_ahead(p) {
+            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
+/// Start a newly described mesh pipeline before its first draw if a worker is
+/// available for speculative work. In the terrain hitch, five mesh pipelines
+/// started at consecutive first binds and compiled for 0.7–1.8 s each. The
+/// ordinary early list only knows keys already seen in previous runs.
+/// `DARNER_PIPELINE_MESH_AHEAD=0` restores the old ordering.
+fn mesh_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PIPELINE_MESH_AHEAD").is_none_or(|v| v != "0"))
 }
 
 fn early_start(p: &Arc<Pending>) {
@@ -1790,9 +1813,10 @@ struct Queue {
     /// Requested ones a draw or dispatch is waiting on: before the other
     /// requests ([`Queue::expedite`]).
     blocked: VecDeque<Arc<Pending>>,
-    /// Siblings of a pipeline a draw asked for, queued ahead
-    /// ([`warm_siblings`]): after the early and slow lists, and how many of
-    /// them are being made ([`sibling_limit`]).
+    /// Newly created mesh pipelines, before sibling guesses but after demand
+    /// and the early and slow lists. Both speculative lists share a worker cap.
+    mesh_ahead: VecDeque<Arc<Pending>>,
+    /// Speculative siblings of a used pipeline ([`sibling_limit`]).
     siblings: VecDeque<Arc<Pending>>,
     siblings_now: usize,
     /// Early and slow pipelines being made ([`keep_free`]).
@@ -1817,6 +1841,7 @@ impl Queue {
             promotions_since_sweep: 0,
             requested: VecDeque::new(),
             blocked: VecDeque::new(),
+            mesh_ahead: VecDeque::new(),
             siblings: VecDeque::new(),
             siblings_now: 0,
             unasked_now: 0,
@@ -1902,6 +1927,27 @@ impl Queue {
     /// Queues `p` as a sibling made ahead ([`warm_siblings`]), if it is not
     /// queued: whether it was.
     fn push_sibling(&mut self, p: &Arc<Pending>) -> bool {
+        if !Self::push_speculative(&mut self.siblings, p) {
+            return false;
+        }
+        p.sibling.store(true, Ordering::Relaxed);
+        true
+    }
+
+    fn push_mesh_ahead(&mut self, p: &Arc<Pending>) -> bool {
+        // The title can create thousands of PSOs, many never drawn. Leave
+        // the rest to demand instead of holding them in an unbounded queue.
+        const MESH_AHEAD_QUEUE: usize = 16;
+        if self.mesh_ahead.len() >= MESH_AHEAD_QUEUE {
+            self.mesh_ahead.retain(|q| q.queue_state.load(Ordering::Relaxed) == EARLY);
+        }
+        self.mesh_ahead.len() < MESH_AHEAD_QUEUE && Self::push_speculative(&mut self.mesh_ahead, p)
+    }
+
+    fn push_speculative(list: &mut VecDeque<Arc<Pending>>, p: &Arc<Pending>) -> bool {
+        if p.left_out.is_some() || p.made.get().is_some() || p.retry_waits() {
+            return false;
+        }
         if p.queue_state
             .compare_exchange(NOT_QUEUED, EARLY, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -1909,8 +1955,7 @@ impl Queue {
             return false;
         }
         p.expedited.store(false, Ordering::Relaxed);
-        p.sibling.store(true, Ordering::Relaxed);
-        self.siblings.push_back(p.clone());
+        list.push_back(p.clone());
         true
     }
 
@@ -1924,11 +1969,12 @@ impl Queue {
     fn pop_in(&mut self, screens_only: bool, asked_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // Requested work can keep stale early entries behind an unclaimed one.
         // Sweep on a worker, only after enough promotions to pay for this scan.
-        let early_slots = self.early.len() + self.slow.len() + self.siblings.len();
+        let early_slots = self.early.len() + self.slow.len() + self.mesh_ahead.len() + self.siblings.len();
         if self.promotions_since_sweep != 0 && self.promotions_since_sweep >= early_slots.div_ceil(2) {
             let early = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == EARLY;
             self.early.retain(early);
             self.slow.retain(early);
+            self.mesh_ahead.retain(early);
             self.siblings.retain(early);
             self.promotions_since_sweep = 0;
         }
@@ -1976,7 +2022,7 @@ impl Queue {
                 }
             }
             if p.is_none() && free && !asked_only && self.siblings_now < sibling_limit() {
-                p = unclaimed(&mut self.siblings);
+                p = unclaimed(&mut self.mesh_ahead).or_else(|| unclaimed(&mut self.siblings));
                 if let Some(p) = &p {
                     p.was_sibling.store(true, Ordering::Relaxed);
                     self.siblings_now += 1;
@@ -3684,8 +3730,8 @@ mod tests {
         assert!(queue.pop(false, 1).is_none(), "its sibling entry is not taken again");
     }
 
-    /// The title's pipelines go into their families as created; a first use
-    /// of one new to the book queues its siblings, one known does not.
+    /// The title's pipelines go into their families as created; even a
+    /// previously used, already made pipeline can have an unlearned sibling.
     #[test]
     fn a_new_first_use_queues_its_siblings() {
         if siblings_most() == 0 {
@@ -3697,11 +3743,88 @@ mod tests {
         let other = adopt(of_shaders(&["fffffffffffffff1", "fffffffffffffff3"], false, 2));
         assert!(super::super::library::note_used("a-new-first-use-queues-its-siblings"), "new to the book");
         assert!(!super::super::library::note_used("a-new-first-use-queues-its-siblings"), "known");
+        super::super::library::note_used(&used.key);
+        assert!(used.made.set(None).is_ok());
         // Held: as if a worker had it, so that nothing makes it here.
         used.queue_state.store(MAKING, Ordering::Relaxed);
         first_use(&used);
         assert_ne!(sibling.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "queued ahead");
         assert!(sibling.sibling.load(Ordering::Relaxed));
         assert_eq!(other.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "another family");
+    }
+
+    #[test]
+    fn mesh_ahead_is_bounded_promotable_and_reclaims_stale_entries() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        let entries: Vec<_> = (0..17).map(|_| new()).collect();
+        for p in &entries[..16] {
+            assert!(queue.push_mesh_ahead(p));
+        }
+        assert!(!queue.push_mesh_ahead(&entries[16]));
+        assert_eq!(queue.push_as(&entries[0], REQUESTED, false), Some(false));
+        assert!(queue.push_mesh_ahead(&entries[16]), "promotion frees speculative capacity");
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &entries[0]));
+        assert_eq!(entries[0].queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(!queue.push_mesh_ahead(&entries[0]));
+        assert!(queue.pop_in(true, false, 1).is_none(), "screen workers do not take guesses");
+    }
+
+    #[test]
+    fn mesh_ahead_is_independent_of_saturated_siblings_and_shares_their_workers() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        let siblings: Vec<_> = (0..20).map(|_| new()).collect();
+        for sibling in &siblings {
+            assert!(queue.push_sibling(sibling));
+        }
+        let mesh = new();
+        let demand = new();
+        assert!(queue.push_mesh_ahead(&mesh), "siblings do not consume mesh capacity");
+        assert_eq!(queue.push_as(&demand, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &demand));
+        queue.siblings_now = sibling_limit();
+        assert!(queue.pop(false, 1).is_none(), "both kinds share the worker cap");
+        queue.siblings_now = 0;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &mesh), "mesh before siblings");
+        assert!(mesh.was_sibling.load(Ordering::Relaxed));
+        assert_eq!(queue.siblings_now, 1);
+        queue.siblings_now = 0;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &siblings[0]));
+    }
+
+    #[test]
+    fn promoted_mesh_and_sibling_entries_are_swept_without_losing_demand() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        let mesh = new();
+        let sibling = new();
+        assert!(queue.push_mesh_ahead(&mesh));
+        assert!(queue.push_sibling(&sibling));
+        assert_eq!(queue.push_as(&mesh, REQUESTED, false), Some(false));
+        assert_eq!(queue.push_as(&sibling, REQUESTED, false), Some(false));
+        let first = queue.pop(false, 1).unwrap();
+        let second = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&first, &mesh));
+        assert!(Arc::ptr_eq(&second, &sibling));
+        assert!(queue.mesh_ahead.is_empty() && queue.siblings.is_empty());
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn speculative_work_respects_refusals_completion_and_memory_retry() {
+        let mut queue = Queue::new();
+        let mut excluded = Pending::new(Vec::new(), None);
+        excluded.left_out = Some("test");
+        assert!(!queue.push_mesh_ahead(&Arc::new(excluded)));
+        let made = Arc::new(Pending::new(Vec::new(), None));
+        assert!(made.made.set(None).is_ok());
+        assert!(!queue.push_mesh_ahead(&made));
+        let deferred = Arc::new(Pending::new(Vec::new(), None));
+        deferred.retry_at.store(u64::MAX, Ordering::Relaxed);
+        assert!(!queue.push_mesh_ahead(&deferred));
+        assert_eq!(deferred.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        deferred.retry_at.store(0, Ordering::Relaxed);
+        assert!(queue.push_mesh_ahead(&deferred));
     }
 }

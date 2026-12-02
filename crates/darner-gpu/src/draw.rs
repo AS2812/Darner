@@ -1025,6 +1025,21 @@ impl<T> HeapRanges<T> {
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
+        // Sparse heaps can have a high slot number but very few retained
+        // ranges. Scan the active ranges instead of every empty index in
+        // this partition. Sort to retain the old removal order: swap_remove
+        // changes dense's iteration order, which the subsequent sweep uses.
+        let probes = self.index.len().saturating_sub(part as usize).div_ceil(parts as usize);
+        if probes > self.dense.len().saturating_mul(4) {
+            let mut slots: Vec<_> = self.dense.iter()
+                .filter_map(|(slot, _)| (slot % parts == part).then_some(*slot))
+                .collect();
+            slots.sort_unstable();
+            for slot in slots {
+                self.remove(slot as usize);
+            }
+            return;
+        }
         let mut slot = part as usize;
         let step = parts as usize;
         while slot < self.index.len() {
@@ -1095,6 +1110,24 @@ mod heap_range_tests {
         // Part 1 of 4 is 1, 5, 9: the pass looks at those anyway.
         ranges.forget_part(1, 4);
         assert!(ranges.slots_where(|&taken| taken).is_empty());
+    }
+
+    #[test]
+    fn sparse_partition_forgetting_keeps_the_old_removal_order() {
+        let mut sparse = HeapRanges::default();
+        let mut reference = HeapRanges::default();
+        for slot in [100_003, 5, 99_999, 12, 50_001, 17, 80_001] {
+            sparse.set(slot, Some((slot, u64::from(slot), u64::from(slot) + 1)));
+            reference.set(slot, Some((slot, u64::from(slot), u64::from(slot) + 1)));
+        }
+        for part in 0..4 {
+            sparse.forget_part(part, 4);
+            for slot in (part as usize..reference.index.len()).step_by(4) {
+                reference.remove(slot);
+            }
+            assert_eq!(sparse.index, reference.index);
+            assert_eq!(sparse.dense, reference.dense);
+        }
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass

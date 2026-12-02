@@ -17029,9 +17029,9 @@ mod present_aside {
         busy: bool,
         /// A present that may tear was refused: the rest of the run presents at the next refresh.
         refused: bool,
-        /// A present for the next refresh was refused: presents go at once again
-        /// for the rest of the run, as before it was asked.
-        vsync_refused: bool,
+        /// The only state of sync interval 1 for this thread's presents: the
+        /// bounded backoff (`VsyncGate`), source of truth, no bool mirror.
+        vsync_gate: super::VsyncGate,
     }
 
     static STATE: (Mutex<Option<State>>, Condvar) = (Mutex::new(None), Condvar::new());
@@ -17266,10 +17266,11 @@ mod present_aside {
         }
     }
 
-    /// Waits until the present handed over last has returned. Whether a present that
-    /// may tear, and whether a present for the next refresh, was refused since the
-    /// last call.
-    pub(super) fn wait() -> (bool, bool) {
+    /// Waits until the present handed over last has returned. Whether a
+    /// present that may tear was refused since the last call. Sync interval
+    /// 1 needs no answer here: its backoff lives in `VsyncGate` on this
+    /// thread, the source of truth.
+    pub(super) fn wait() -> bool {
         let began = trace_to().map(|_| stamp());
         let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -17278,9 +17279,7 @@ mod present_aside {
                 if let Some(began) = began {
                     WAITED.fetch_add(stamp() - began, std::sync::atomic::Ordering::Relaxed);
                 }
-                // The v-sync answer is kept in the state: the thread that presents
-                // reads it for the next job, so it is copied, not taken.
-                return (std::mem::take(&mut state.refused), state.vsync_refused);
+                return std::mem::take(&mut state.refused);
             }
             s = STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
         }
@@ -17307,7 +17306,7 @@ mod present_aside {
             THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
         });
         if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = present(&job, &mut Pace::default(), false);
+            let _ = present(&job, &mut Pace::default(), &mut super::VsyncGate::default());
             return;
         }
         let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -17349,9 +17348,10 @@ mod present_aside {
         Ok(())
     }
 
-    /// The present itself: whether a present that may tear, and whether a present
-    /// for the next refresh, was refused (and made again without it).
-    fn present(job: &Job, pace: &mut Pace, vsync_refused: bool) -> (bool, bool) {
+    /// The present itself: whether a present that may tear was refused (and
+    /// made again without it). A refusal of sync interval 1 is recorded in
+    /// `gate`, the source of truth, and needs no return.
+    fn present(job: &Job, pace: &mut Pace, gate: &mut super::VsyncGate) -> bool {
         let began = trace_to().map(|_| stamp());
         if let Some(c) = &job.copy {
             let copied = copy_in(&job.chain, c);
@@ -17369,10 +17369,21 @@ mod present_aside {
         }
         let paced = pace.wait(&job.chain, job.scene);
         let called = began.map(|_| stamp());
-        let vsync_unavailable = vsync_refused || !crate::streamline::present_vsync_available();
+        // As in `Presenter::show`: sync interval 1 is withheld only while the
+        // bounded backoff for this chain and backend runs, and Streamline's
+        // own answer on DLSS-G is consulted at every present. A paced present
+        // already waited for its refresh and keeps 0 in `present_args`.
+        let vsync_chain = job.chain.as_raw() as usize;
+        let vsync_backend = super::vsync_backend();
+        let issued = std::time::Instant::now();
+        let gate_blocked = gate.unavailable(vsync_chain, vsync_backend, issued);
+        let vsync_unavailable = gate_blocked || !crate::streamline::present_vsync_available();
         let (interval, flags) = super::present_args(job.tearing, paced, vsync_unavailable);
         // SAFETY: the swap chain's own call, by the one thread that uses it now.
         let shown = unsafe { job.chain.Present(interval, flags) };
+        if interval == 1 && shown.is_ok() && gate.succeed(vsync_chain, vsync_backend) {
+            tracing::info!(frame = job.frame, "a present for the next refresh is accepted again (v-sync recovered)");
+        }
         pace.presented();
         if let (Some(began), Some(called)) = (began, called) {
             let returned = stamp();
@@ -17391,7 +17402,6 @@ mod present_aside {
             ]);
         }
         let mut refused = false;
-        let mut vsync_now = false;
         if shown.is_err() && job.tearing {
             tracing::warn!(code = %shown, frame = job.frame, "a present with allow-tearing was refused; retrying without the flag");
             let (interval, flags) = super::present_args(false, paced, vsync_unavailable);
@@ -17399,15 +17409,17 @@ mod present_aside {
             let retried = unsafe { job.chain.Present(interval, flags) };
             refused = true;
             if interval == 1 && super::vsync_rejected(retried) {
-                vsync_now = true;
-                tracing::warn!(code = %retried, frame = job.frame, "a present for the next refresh was refused; presenting at once for the rest of the run");
+                let backoff = gate.refuse(vsync_chain, vsync_backend, issued, super::vsync_transient(retried));
+                tracing::warn!(code = %retried, frame = job.frame, retry_ms = backoff.as_millis() as u64, "a present for the next refresh was refused; presenting at once and retrying sync interval 1 after the backoff");
                 // SAFETY: as above.
                 let _ = unsafe { job.chain.Present(0, DXGI_PRESENT(0)) };
+            } else if interval == 1 && retried.is_ok() && gate.succeed(vsync_chain, vsync_backend) {
+                tracing::info!(frame = job.frame, "a present for the next refresh is accepted again (v-sync recovered)");
             }
         } else if interval == 1 && super::vsync_rejected(shown) {
             // Tearing was off and no pace had waited, so sync interval 1 was asked.
-            vsync_now = true;
-            tracing::warn!(code = %shown, frame = job.frame, "a present for the next refresh was refused; presenting at once for the rest of the run");
+            let backoff = gate.refuse(vsync_chain, vsync_backend, issued, super::vsync_transient(shown));
+            tracing::warn!(code = %shown, frame = job.frame, retry_ms = backoff.as_millis() as u64, "a present for the next refresh was refused; presenting at once and retrying sync interval 1 after the backoff");
             // SAFETY: as above.
             let _ = unsafe { job.chain.Present(0, DXGI_PRESENT(0)) };
         } else if shown.is_err() {
@@ -17418,33 +17430,33 @@ mod present_aside {
             // SAFETY: the queue's own fence; the copy and the present are before it.
             let _ = unsafe { c.queue.Signal(&c.ran, c.at) };
         }
-        (refused, vsync_now)
+        refused
     }
 
     fn run() {
         crate::cores::keep_on_fast_cores("darner-present");
         let mut pace = Pace::default();
         loop {
-            let (job, vsync_refused) = {
+            let (job, mut gate) = {
                 let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     let state = s.get_or_insert_with(State::default);
                     if let Some(job) = state.job.take() {
-                        break (job, state.vsync_refused);
+                        break (job, std::mem::take(&mut state.vsync_gate));
                     }
                     s = STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let (refused, vsync_now) = {
+            let refused = {
                 let _showing = crate::timeline::span("the host's Present, on its own thread");
-                present(&job, &mut pace, vsync_refused)
+                present(&job, &mut pace, &mut gate)
             };
             drop(job);
             let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
             let state = s.get_or_insert_with(State::default);
             state.busy = false;
             state.refused |= refused;
-            state.vsync_refused |= vsync_now;
+            state.vsync_gate = gate;
             drop(s);
             STATE.1.notify_all();
         }
@@ -17663,8 +17675,8 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-    /// A larger, optional overlay output was refused by DXGI this run.
-    ui_output_refused: bool,
+    /// Debounce optional output resizes and remember a refused size.
+    ui_output: ui_output::Output,
     /// Its back buffers ([`swap_buffers_for`]).
     buffers: u32,
     copy: HostList,
@@ -17690,9 +17702,10 @@ struct Presenter {
     tearing: bool,
     /// Presents ask for that; off for the rest of the run once one such present is refused.
     presents_tearing: bool,
-    /// A present for the next refresh (sync interval 1, [`present_args`]) was refused:
-    /// presents go at once again for the rest of the run, as before it was asked.
-    vsync_refused: bool,
+    /// The only state of sync interval 1 for sync presents: the bounded
+    /// backoff (`VsyncGate`), source of truth, no bool mirror. A transient
+    /// refusal no longer unsyncs the rest of the run.
+    vsync_gate: VsyncGate,
     /// A refused present was logged.
     present_refused: bool,
     /// The swap chain's own queue (`DARNER_PRESENT_QUEUE=1`), if it was made on one.
@@ -17724,15 +17737,26 @@ impl Presenter {
         let issued = Instant::now();
         // (The benchmark record times the host's Present call.)
         let call_began = crate::bench::get().map(|_| Instant::now());
-        let vsync_unavailable = self.vsync_refused || !crate::streamline::present_vsync_available();
+        // Sync interval 1 is withheld only while the bounded backoff for this
+        // chain and backend runs ([`VsyncGate`]); Streamline's own answer on
+        // whether DLSS-G may be asked for it is consulted at every present, so
+        // frame-generation pacing is unchanged. A paced present keeps 0 in
+        // `present_args` regardless.
+        let vsync_chain = self.swap_chain.as_raw() as usize;
+        let vsync_backend = vsync_backend();
+        let gate_blocked = self.vsync_gate.unavailable(vsync_chain, vsync_backend, issued);
+        let vsync_unavailable = gate_blocked || !crate::streamline::present_vsync_available();
         let (interval, flags) = present_args(self.presents_tearing, false, vsync_unavailable);
+        let mut delegated = false;
         let shown = match (self.own.as_mut(), own) {
             (Some(theirs), Some((queue, back))) => {
                 theirs.hand(queue, &self.swap_chain, back, self.presents_tearing, frame);
+                delegated = true;
                 windows::core::HRESULT(0)
             }
             _ if present_aside::on() => {
                 present_aside::hand(self.swap_chain.clone(), self.presents_tearing, frame);
+                delegated = true;
                 windows::core::HRESULT(0)
             }
             _ => {
@@ -17740,6 +17764,9 @@ impl Presenter {
                 unsafe { self.swap_chain.Present(interval, flags) }
             }
         };
+        if !delegated && interval == 1 && shown.is_ok() && self.vsync_gate.succeed(vsync_chain, vsync_backend) {
+            tracing::info!(frame, "a present for the next refresh is accepted again (v-sync recovered)");
+        }
         let mut retry = None;
         if shown.is_err() && self.presents_tearing {
             // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
@@ -17752,16 +17779,18 @@ impl Presenter {
             retry = Some(retried.0);
             if interval == 1 && vsync_rejected(retried) {
                 // The next refresh was refused too (a proxy the SDK does not pace to
-                // it): this frame is shown at once, and the rest as before it was asked.
-                self.vsync_refused = true;
-                tracing::warn!(code = %retried, frame, "a present for the next refresh was refused; presenting at once for the rest of the run");
+                // it): this frame is shown at once, and 1 is probed again after the backoff.
+                let backoff = self.vsync_gate.refuse(vsync_chain, vsync_backend, issued, vsync_transient(retried));
+                tracing::warn!(code = %retried, frame, retry_ms = backoff.as_millis() as u64, "a present for the next refresh was refused; presenting at once and retrying sync interval 1 after the backoff");
                 // SAFETY: as above.
                 retry = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0);
+            } else if interval == 1 && retried.is_ok() && self.vsync_gate.succeed(vsync_chain, vsync_backend) {
+                tracing::info!(frame, "a present for the next refresh is accepted again (v-sync recovered)");
             }
         } else if interval == 1 && vsync_rejected(shown) {
             // Tearing was off, so sync interval 1 was asked, and it was refused.
-            self.vsync_refused = true;
-            tracing::warn!(code = %shown, frame, "a present for the next refresh was refused; presenting at once for the rest of the run");
+            let backoff = self.vsync_gate.refuse(vsync_chain, vsync_backend, issued, vsync_transient(shown));
+            tracing::warn!(code = %shown, frame, retry_ms = backoff.as_millis() as u64, "a present for the next refresh was refused; presenting at once and retrying sync interval 1 after the backoff");
             // SAFETY: as above.
             retry = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0);
         } else if shown.is_err() && !self.present_refused {
@@ -17836,6 +17865,118 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
+/// Bounded recovery from a refused sync interval 1 ([`present_args`]).
+///
+/// Before, one refusal left the run unsynced: a
+/// single transient `DXGI_ERROR_INVALID_CALL` (during a resize or a proxy
+/// hiccup, say) unsynced every present after it. The gate forgets a refusal
+/// on a new swap chain or a new frame-generation backend, and after a
+/// backoff it asks for the next refresh once again. A failed probe backs
+/// off further (a call rejected as unsupported or invalid is probed more
+/// slowly than a possibly transient invalid call), capped, so a backend
+/// that truly cannot pace to the refresh costs at most one extra `Present`
+/// a few seconds rather than a probe a frame. Frame generation's own
+/// availability (`crate::streamline::present_vsync_available`) is consulted
+/// separately at every present, and a paced present never asks for 1 (`pace`
+/// already waited), so neither pacing nor DLSS-G/FSR pacing changes.
+#[derive(Clone, Default)]
+struct VsyncGate {
+    /// The swap chain (`as_raw` as `usize`) the refusal was of.
+    chain: usize,
+    /// [`vsync_backend`]: which present backend asked for 1.
+    backend: u32,
+    /// Presents go at once until this instant; `None`: 1 is asked.
+    until: Option<Instant>,
+    /// Refusals in a row for this chain and backend (the backoff's step).
+    step: u32,
+}
+
+impl VsyncGate {
+    /// Whether 1 must be withheld for `chain` and `backend` at `now`. A new
+    /// chain or backend forgets the refusal at once; the first present at or
+    /// after the backoff asks for 1 again (one probe), keeping the step so
+    /// that a probe that fails backs off further.
+    fn unavailable(&mut self, chain: usize, backend: u32, now: Instant) -> bool {
+        if self.chain != chain || self.backend != backend {
+            self.chain = chain;
+            self.backend = backend;
+            self.until = None;
+            self.step = 0;
+            return false;
+        }
+        match self.until {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                self.until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Record a refusal of 1 at `now`; the backoff to wait before probing
+    /// again.
+    fn refuse(&mut self, chain: usize, backend: u32, now: Instant, transient: bool) -> Duration {
+        if self.chain != chain || self.backend != backend {
+            self.chain = chain;
+            self.backend = backend;
+            self.until = None;
+            self.step = 0;
+        }
+        let backoff = vsync_cooldown(transient, self.step);
+        self.until = Some(now + backoff);
+        self.step = self.step.saturating_add(1);
+        backoff
+    }
+
+    /// 1 was accepted: forget the backoff; whether this chain and backend had
+    /// refused before.
+    fn succeed(&mut self, chain: usize, backend: u32) -> bool {
+        if self.chain != chain || self.backend != backend {
+            self.chain = chain;
+            self.backend = backend;
+            self.until = None;
+            self.step = 0;
+            return false;
+        }
+        let was = self.step != 0 || self.until.is_some();
+        self.until = None;
+        self.step = 0;
+        was
+    }
+}
+
+/// The present backend, for [`VsyncGate`]: a plain chain, DLSS frame
+/// generation asked for, FidelityFX's chain, or DLSS's proxy with frame
+/// generation off (the SDKs pace such presents themselves, so a refusal on
+/// one is not assumed to hold for another).
+fn vsync_backend() -> u32 {
+    if crate::streamline::fsr::live_swap_chain() {
+        2
+    } else if crate::streamline::swap_chain_proxied() {
+        if crate::streamline::framegen_asked() { 1 } else { 3 }
+    } else {
+        0
+    }
+}
+
+/// How long presents go at once after a refusal of 1, by how many in a row
+/// have failed (`step`): 1 s doubling to a cap for a possibly transient
+/// invalid call, 5 s for the rest (unsupported, invalid argument, not
+/// implemented: a chain- or backend-scoped refusal, probed rarely).
+fn vsync_cooldown(transient: bool, step: u32) -> Duration {
+    let base_ms: u64 = if transient { 1_000 } else { 5_000 };
+    let shift = step.min(5);
+    Duration::from_millis(base_ms.saturating_mul(1_u64 << shift).min(30_000_u64))
+}
+
+/// Whether a refusal of 1 may be a passing state ([`VsyncGate`] probes it
+/// again sooner): an invalid call, for instance while the chain is being
+/// made again.
+fn vsync_transient(code: windows::core::HRESULT) -> bool {
+    code == DXGI_ERROR_INVALID_CALL
+}
+
 /// The arguments of one `Present` call: the sync interval and the flags.
 ///
 /// A present that may tear is shown at once (`DXGI_PRESENT_ALLOW_TEARING` with sync
@@ -17843,9 +17984,9 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 /// `DARNER_TEARING=0` only cleared the tearing flags before (#80), without explicitly
 /// requesting a vertical blank. A paced present
 /// of `present_aside` has already waited for its refresh ([`present_aside::Pace::wait`]),
-/// and a sync interval of 1 would wait for one more, so it keeps 0. Once a present of
-/// sync interval 1 has been refused (`vsync_refused`), 1 is not asked again and the
-/// presents go as they did before it was asked.
+/// and a sync interval of 1 would wait for one more, so it keeps 0. While a present
+/// of sync interval 1 is refused and its backoff is running ([`VsyncGate`]),
+/// presents go as they did before it was asked; afterwards 1 is asked again.
 fn present_args(tearing: bool, paced: bool, vsync_unavailable: bool) -> (u32, DXGI_PRESENT) {
     if paced {
         (0, DXGI_PRESENT(0))
@@ -17878,12 +18019,74 @@ mod present_args_tests {
         assert_eq!(present_args(false, false, false), (1, DXGI_PRESENT(0)));
         // Tearing off and paced: as above, the refresh is already waited for.
         assert_eq!(present_args(false, true, false), (0, DXGI_PRESENT(0)));
-        // V-sync refused once: shown at once again, for the rest of the run.
+        // V-sync in its backoff: shown at once until it is probed again.
         assert_eq!(present_args(false, false, true), (0, DXGI_PRESENT(0)));
+        // A paced present stays at once even while 1 is available again.
+        assert_eq!(present_args(false, true, true), (0, DXGI_PRESENT(0)));
         // Tearing on is unchanged by a v-sync refusal.
         assert_eq!(present_args(true, false, true), (0, DXGI_PRESENT_ALLOW_TEARING));
         assert!(vsync_rejected(DXGI_ERROR_INVALID_CALL));
         assert!(!vsync_rejected(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(vsync_transient(DXGI_ERROR_INVALID_CALL));
+        assert!(!vsync_transient(DXGI_ERROR_UNSUPPORTED));
+        assert!(!vsync_transient(DXGI_ERROR_DEVICE_REMOVED));
+    }
+}
+
+#[cfg(test)]
+mod vsync_gate_tests {
+    use super::*;
+
+    #[test]
+    fn a_transient_refusal_is_probed_again_after_a_short_backoff() {
+        let t0 = Instant::now();
+        let mut gate = VsyncGate::default();
+        assert!(!gate.unavailable(1, 0, t0));
+        assert_eq!(gate.refuse(1, 0, t0, true), Duration::from_secs(1));
+        assert!(gate.unavailable(1, 0, t0 + Duration::from_millis(999)));
+        // The backoff is over: this present asks for 1 again.
+        assert!(!gate.unavailable(1, 0, t0 + Duration::from_secs(1)));
+        // The probe fails too: the backoff doubles.
+        assert_eq!(gate.refuse(1, 0, t0 + Duration::from_secs(1), true), Duration::from_secs(2));
+        assert!(gate.unavailable(1, 0, t0 + Duration::from_secs(2)));
+        assert!(!gate.unavailable(1, 0, t0 + Duration::from_secs(3)));
+        // A probe that gets through clears the backoff: the next refusal
+        // starts from the short one again.
+        assert!(gate.succeed(1, 0));
+        assert!(!gate.unavailable(1, 0, t0 + Duration::from_secs(3)));
+        assert_eq!(gate.refuse(1, 0, t0 + Duration::from_secs(3), true), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_refusal_does_not_carry_to_a_new_chain_or_backend() {
+        let t0 = Instant::now();
+        let mut gate = VsyncGate::default();
+        assert_eq!(gate.refuse(1, 0, t0, true), Duration::from_secs(1));
+        assert_eq!(gate.refuse(1, 0, t0, true), Duration::from_secs(2));
+        // A new chain asks for 1 at once, and its first refusal starts again.
+        assert!(!gate.unavailable(2, 0, t0));
+        assert_eq!(gate.refuse(2, 0, t0, true), Duration::from_secs(1));
+        // So does a new backend (frame generation switched), on any chain.
+        assert!(!gate.unavailable(2, 1, t0));
+        assert_eq!(gate.refuse(2, 1, t0, false), Duration::from_secs(5));
+        // Even a refusal recorded straight for the new backend resets.
+        assert_eq!(gate.refuse(9, 3, t0, true), Duration::from_secs(1));
+        assert!(!gate.succeed(8, 0));
+    }
+
+    #[test]
+    fn a_permanent_refusal_is_probed_more_slowly_and_capped() {
+        let t0 = Instant::now();
+        let mut gate = VsyncGate::default();
+        let mut at = t0;
+        for backoff in [5, 10, 20, 30, 30] {
+            assert_eq!(gate.refuse(1, 0, at, false), Duration::from_secs(backoff));
+            assert!(gate.unavailable(1, 0, at + Duration::from_secs(backoff - 1)));
+            at += Duration::from_secs(backoff);
+            assert!(!gate.unavailable(1, 0, at));
+        }
+        assert_eq!(vsync_cooldown(true, 100), Duration::from_secs(30));
+        assert_eq!(vsync_cooldown(false, 100), Duration::from_secs(30));
     }
 }
 
@@ -18849,12 +19052,8 @@ impl Host {
         }
         // The present handed to its own thread has returned before the swap chain is touched again.
         if present_aside::on() {
-            let (refused, vsync_refused) = present_aside::wait();
-            if refused {
+            if present_aside::wait() {
                 p.presents_tearing = false;
-            }
-            if vsync_refused {
-                p.vsync_refused = true;
             }
         }
         if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
@@ -18879,11 +19078,10 @@ impl Host {
         }
         let title_size = (width, height);
         let enable_ui_output = ui_output::enabled()
-            && !p.ui_output_refused
             && !crate::streamline::framegen_live()
             && base_view.is_some();
         let (mut width, mut height) = if enable_ui_output {
-            ui_output::size(p.hwnd, title_size, (p.width, p.height))
+            p.ui_output.size(p.hwnd, title_size, (p.width, p.height))
         } else {
             title_size
         };
@@ -18922,7 +19120,7 @@ impl Host {
                         tracing::warn!(error = %e, width, height, "swap chain not resized");
                         return None;
                     }
-                    p.ui_output_refused = true;
+                    p.ui_output.refuse((width, height));
                     tracing::warn!(error = %e, width, height, "native UI output resize refused; using the title's output size");
                     (width, height) = title_size;
                     if (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
@@ -18952,7 +19150,7 @@ impl Host {
             match crate::compose::Composer::single(self, format) {
                 Ok(c) => p.single = Some(c),
                 Err(e) if native_ui_output => {
-                    p.ui_output_refused = true;
+                    p.ui_output.refuse((width, height));
                     tracing::warn!(error = %e, "native UI output needs a single-plane composer; using the title's output size");
                     drop(presentation);
                     return self.present_placed(texture, state_u32, overlay, placement, frame, video);
@@ -18964,6 +19162,7 @@ impl Host {
                 }
             }
         }
+        let content = native_ui_output.then(|| ui_output::content_rect(title_size, (width, height)));
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
@@ -19035,6 +19234,7 @@ impl Host {
                         over.map(|(over, _, over_fmt)| (over, over_fmt, placement[1])),
                         &back,
                         (width, height),
+                        content,
                     ) {
                         copy.close();
                         drop(back);
@@ -19090,8 +19290,16 @@ impl Host {
                     None,
                     &back,
                     (width, height),
+                    content,
                 ) {
                     copy.close();
+                    if native_ui_output {
+                        p.ui_output.refuse((width, height));
+                        drop(back);
+                        drop(presentation);
+                        tracing::warn!(%err, "native UI output draw failed; using the title's output size");
+                        return self.present_placed(texture, state_u32, overlay, placement, frame, video);
+                    }
                     tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
                     return None;
                 }
@@ -19481,7 +19689,7 @@ impl Host {
                 width,
                 height,
                 format,
-                ui_output_refused: false,
+                ui_output: ui_output::Output::default(),
                 buffers: BUFFERS,
                 copy,
                 ahead: Vec::new(),
@@ -19495,7 +19703,7 @@ impl Host {
                 menu: menu::Menu::new(),
                 tearing,
                 presents_tearing: tearing,
-                vsync_refused: false,
+                vsync_gate: VsyncGate::default(),
                 present_refused: false,
                 own,
                 smooth: smooth::on().then(|| {

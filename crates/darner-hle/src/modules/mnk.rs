@@ -159,9 +159,12 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     }
 }
 
-struct Bindings {
-    buttons: Vec<(u8, u32)>,
-    axes: [Vec<u8>; 6],
+/// The file's bindings, shared as an `Arc` with the native path, which
+/// reads the buttons and the axes rows from one copy per poll instead of
+/// cloning the button list per key.
+pub(crate) struct Bindings {
+    pub(crate) buttons: Vec<(u8, u32)>,
+    pub(crate) axes: [Vec<u8>; 6],
     sensitivity: f32,
 }
 
@@ -326,13 +329,16 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
     state.1.clone().flatten()
 }
 
-/// The keys `bindings.ini` binds to gamepad buttons, as (virtual key, button), for the
-/// native mouse path's stand-in pad (`gameinput::fallback_for_seat`); `None` while mouse
-/// and keyboard is off or the file does not read. That path used only its own table, so
-/// the shipped `Y = F` (get in a vehicle) did nothing: F was the left stick's click there
-/// and the Y key the Y button (user report, v2026.11.30.01).
-pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
-    config().map(|b| b.buttons.clone())
+/// The bindings, shared with the native mouse path's stand-in pad
+/// (`gameinput::fallback_for_seat`), which reads the buttons and the axes
+/// rows' keyboard keys from them; `None` while mouse and keyboard is off or
+/// the file does not read. That path used only its own table, so the shipped
+/// `Y = F` (get in a vehicle) did nothing: F was the left stick's click there
+/// and the Y key the Y button (user report, v2026.11.30.01). The axes rows
+/// are in [`AXES`] order; mouse and wheel entries on them are the legacy
+/// sampler's only (see `gameinput`).
+pub(crate) fn bindings() -> Option<Arc<Bindings>> {
+    config()
 }
 
 pub(crate) fn enabled() -> bool {
@@ -535,6 +541,18 @@ mod tests {
         assert!(m.stick[0] > 0.0);
         m.update_look([0, 0], start + dt * 17, dt, 0.135);
         assert_eq!(m.stick, [0.0; 2]);
+    }
+
+    #[test]
+    fn axes_parse_in_axes_order() {
+        // The rows the native path reads by index (`gameinput::AXIS_CONTROLS`).
+        let b = parse("MoveUp = I, Mouse1\nLT = X\nMoveDown = J\nRT = K\nMoveLeft = A\nMoveRight = D").unwrap();
+        assert_eq!(b.axes[0], [b'X'], "LT");
+        assert_eq!(b.axes[1], [b'K'], "RT");
+        assert_eq!(b.axes[2], [b'A'], "MoveLeft");
+        assert_eq!(b.axes[3], [b'D'], "MoveRight");
+        assert_eq!(b.axes[4], [b'J'], "MoveDown");
+        assert_eq!(b.axes[5], [b'I', 1], "MoveUp");
     }
 
     #[test]

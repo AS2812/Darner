@@ -496,12 +496,65 @@ fn scale_key_sticks_live(pad: PadState, scale_right: bool) -> PadState {
     scale_key_sticks(pad, factor, crate::mousehook::is_menu_or_paused(), scale_right)
 }
 
+/// The file's bindings as the native path reads them: the button bindings
+/// and the six axes rows in `mnk::AXES` order, borrowed from the shared
+/// bindings for one poll (empty when the file does not read, so the
+/// stand-in table alone drives).
+#[derive(Clone, Copy)]
+struct Bound<'a> {
+    buttons: &'a [(u8, u32)],
+    axes: &'a [Vec<u8>],
+}
+
+/// The axes rows and the control each drives, in `mnk::AXES` order. The
+/// legacy sampler's prompt map (`mnk::bound_controls`) names the same rows.
+const AXIS_CONTROLS: [(PadControl, usize); 6] = [
+    (PadControl::LeftTrigger, 0),
+    (PadControl::RightTrigger, 1),
+    (PadControl::LeftStickLeft, 2),
+    (PadControl::LeftStickRight, 3),
+    (PadControl::LeftStickDown, 4),
+    (PadControl::LeftStickUp, 5),
+];
+
+/// A keyboard key in `bindings.ini`: not a mouse button (1-6) and not a
+/// mouse wheel pseudo-key (`0x0E`/`0x0F`). Mouse and wheel entries cannot
+/// fire in native mode and are never advertised in its prompts.
+fn is_keyboard_key(vk: u8) -> bool {
+    vk >= 0x08 && !matches!(vk, 0x0E | 0x0F)
+}
+
+// Off Windows there is no bindings file; this only shapes the empty case.
+#[cfg(not(windows))]
+struct NoBindings {
+    buttons: Vec<(u8, u32)>,
+    axes: [Vec<u8>; 6],
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return scale_key_sticks_live(state, false);
     }
+    #[cfg(windows)]
+    let bound = mnk::bindings();
+    #[cfg(not(windows))]
+    let bound: Option<std::sync::Arc<NoBindings>> = None;
+    let empty_axes: [Vec<u8>; 6] = Default::default();
+    fallback_with(
+        keys,
+        seat,
+        &Bound {
+            buttons: bound.as_deref().map_or(&[], |b| b.buttons.as_slice()),
+            axes: bound.as_deref().map_or(&empty_axes[..], |b| &b.axes[..]),
+        },
+    )
+}
+
+/// [`fallback_for_seat`] for one set of bindings: the stand-in pad's buttons
+/// plus the file's buttons and axes keyboard keys.
+fn fallback_with(keys: &[KeyState], seat: VehicleSeat, bound: &Bound<'_>) -> PadState {
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| key_matches(pad_key(k), vk)) {
             1.0
@@ -510,37 +563,53 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         }
     };
     let on = |control| on_key(fallback_key(control));
+    // An axis' effective keys: the row's keyboard keys, or the stand-in key
+    // when the row has none. Mouse and wheel entries on a row never fire
+    // here; the legacy sampler and the captured overlay keep those.
+    let on_axis = |control: PadControl| {
+        let Some(&(_, row)) = AXIS_CONTROLS.iter().find(|&&(c, _)| c == control) else {
+            return 0.0;
+        };
+        let mut configured = false;
+        for &vk in &bound.axes[row] {
+            if is_keyboard_key(vk) {
+                configured = true;
+                if on_key(vk) != 0.0 {
+                    return 1.0;
+                }
+            }
+        }
+        if configured { 0.0 } else { on(control) }
+    };
     let driving = seat == VehicleSeat::Driver;
     // With mouse and keyboard on, `bindings.ini`'s buttons count, and a key it binds
     // drives only what it binds there, not also the table's button (F was the left
     // stick's click in the table and the Y button, get in a vehicle, in the file).
-    #[cfg(windows)]
-    let bound = mnk::bound_buttons();
-    #[cfg(not(windows))]
-    let bound: Option<Vec<(u8, u32)>> = None;
-    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key_matches(vk, key)));
+    let rebound = |vk: u8| bound.buttons.iter().any(|&(key, _)| key_matches(vk, key));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
             !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
-    let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
+    let buttons = bound.buttons.iter().fold(buttons, |all, &(vk, bit)| {
         // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
         // by their virtual key.
         if keys.iter().any(|k| key_matches(pad_key(k), vk) || key_matches(k.virtual_key, vk)) { all | bit } else { all }
     });
     let (left_trigger, right_trigger, left_y) = if driving {
+        // In a vehicle the Move keys take the W/S throttle and brake roles;
+        // the triggers keep their own keys too.
         (
-            on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),
-            on(PadControl::RightTrigger).max(on(PadControl::LeftStickUp)),
+            on_axis(PadControl::LeftTrigger).max(on_axis(PadControl::LeftStickDown)),
+            on_axis(PadControl::RightTrigger).max(on_axis(PadControl::LeftStickUp)),
             on_key(0xA0) - on_key(0xA2),
         )
     } else {
         (
-            on(PadControl::LeftTrigger),
-            on(PadControl::RightTrigger),
-            on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown),
+            on_axis(PadControl::LeftTrigger),
+            on_axis(PadControl::RightTrigger),
+            on_axis(PadControl::LeftStickUp) - on_axis(PadControl::LeftStickDown),
         )
     };
     scale_key_sticks_live(
@@ -548,7 +617,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             buttons,
             left_trigger,
             right_trigger,
-            left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
+            left_x: on_axis(PadControl::LeftStickRight) - on_axis(PadControl::LeftStickLeft),
             left_y,
             right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
             right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
@@ -1252,16 +1321,38 @@ pub fn key_prompts() -> bool {
 #[cfg(windows)]
 pub fn prompt_keys() -> Option<Vec<(darner_core::pad::PadControl, Vec<u8>)>> {
     if native_mouse_enabled() {
-        mnk::bound_buttons().map(|buttons| native_prompt_keys(&buttons))
+        mnk::bindings().map(|bindings| {
+            native_prompt_keys(&Bound {
+                buttons: &bindings.buttons,
+                axes: &bindings.axes[..],
+            })
+        })
     } else {
         mnk::prompt_keys()
     }
 }
 
-/// The native path takes buttons from the file, but its axes still use the
-/// stand-in pad. Include unsuppressed fallback buttons as secondary choices.
+/// The native path takes buttons and axes keyboard keys from the file,
+/// but axes rows without any and the right stick still use the stand-in
+/// pad. Include unsuppressed fallback buttons as secondary choices.
+///
+/// Only keyboard keys can be named here. A mouse or wheel entry in the file
+/// cannot fire in native mode (`Host::keys` reports no mouse buttons and no
+/// wheel pseudo-keys on the axes rows either: those stay with the legacy
+/// sampler, `mnk::sample`), and the native mouse overlay's own
+/// mappings change with the context: captured on foot LMB/RMB are RT/LT and
+/// MMB is RS (`overlay_mouse_mapping`), in a vehicle they are RB/LB, in a
+/// menu they are A/B (and MMB is the map drag), and uncaptured they are
+/// nothing. The prompt is a startup snapshot that cannot follow that
+/// context, so no mouse key is listed for any control: a prompt must name a
+/// key that fires in every context. The axes rows' keyboard keys do, with
+/// the stand-in key as fallback where a row has none: Z/C fire LT/RT on
+/// foot, in a vehicle (`fallback_with` takes the effective Move keys
+/// alongside them), and in menus (the fallback pad is merged there too),
+/// and H fires RS likewise. The Move labels are the on-foot ones; in a
+/// vehicle those same keys take the W/S throttle and brake roles.
 #[cfg(any(windows, test))]
-fn native_prompt_keys(bound: &[(u8, u32)]) -> Vec<(PadControl, Vec<u8>)> {
+fn native_prompt_keys(bound: &Bound<'_>) -> Vec<(PadControl, Vec<u8>)> {
     use PadControl as C;
     let buttons = [
         (C::A, A), (C::B, B), (C::X, X), (C::Y, Y),
@@ -1271,18 +1362,23 @@ fn native_prompt_keys(bound: &[(u8, u32)]) -> Vec<(PadControl, Vec<u8>)> {
         (C::Left, LEFT), (C::Right, RIGHT),
     ];
     let mut result: Vec<_> = buttons.into_iter().map(|(control, bit)| {
-        let mut keys: Vec<u8> = bound.iter().filter_map(|&(key, b)| {
-            (b == bit && key >= 0x08 && !matches!(key, 0x0E | 0x0F)).then_some(key)
+        let mut keys: Vec<u8> = bound.buttons.iter().filter_map(|&(key, b)| {
+            (b == bit && is_keyboard_key(key)).then_some(key)
         }).collect();
         keys.extend(FALLBACK_BUTTONS.iter().filter_map(|&(key, b)| {
-            (b == bit && !bound.iter().any(|&(k, _)| key_matches(key, k))).then_some(key)
+            (b == bit && !bound.buttons.iter().any(|&(k, _)| key_matches(key, k))).then_some(key)
         }));
         (control, keys)
     }).collect();
+    // The axes rows: the effective keys `fallback_with` fires (the row's
+    // keyboard keys, or the stand-in key when it has none).
+    result.extend(AXIS_CONTROLS.iter().map(|&(control, row)| {
+        let keys: Vec<u8> = bound.axes[row].iter().copied().filter(|&vk| is_keyboard_key(vk)).collect();
+        (control, if keys.is_empty() { vec![fallback_key(control)] } else { keys })
+    }));
+    // The right stick has no row: the stand-in keys still fire.
     result.extend([
-        C::LeftTrigger, C::RightTrigger, C::LeftStickUp, C::LeftStickDown,
-        C::LeftStickLeft, C::LeftStickRight, C::RightStickUp, C::RightStickDown,
-        C::RightStickLeft, C::RightStickRight,
+        C::RightStickUp, C::RightStickDown, C::RightStickLeft, C::RightStickRight,
     ].into_iter().map(|control| (control, vec![fallback_key(control)])));
     result
 }
@@ -4485,16 +4581,85 @@ mod tests {
 
     #[test]
     fn native_prompt_map_matches_bound_buttons_and_fallback_axes() {
-        let map = native_prompt_keys(&[(b'F', Y), (0x10, A), (1, RIGHT_STICK), (0x0E, X)]);
+        let no_axes: [Vec<u8>; 6] = Default::default();
+        let map = native_prompt_keys(&Bound {
+            buttons: &[(b'F', Y), (0x10, A), (1, RIGHT_STICK), (0x0E, X)],
+            axes: &no_axes,
+        });
         let keys = |control| &map.iter().find(|(c, _)| *c == control).unwrap().1;
         assert_eq!(keys(PadControl::Y)[0], b'F');
         assert!(!keys(PadControl::LeftStick).contains(&b'F'));
         assert!(!keys(PadControl::LeftStick).contains(&0xA0));
         assert_eq!(keys(PadControl::A)[0], 0x10);
         assert_eq!(keys(PadControl::LeftStickUp), &[b'W']);
-        assert_eq!(keys(PadControl::RightTrigger), &[fallback_key(PadControl::RightTrigger)]);
+        // The triggers and RS name keys that fire in every context. The
+        // overlay mouse changes with seat, menu and capture, so no mouse
+        // key is listed for any control in native mode (see
+        // `native_prompt_keys`).
+        assert_eq!(keys(PadControl::LeftTrigger), &[b'Z']);
+        assert_eq!(keys(PadControl::RightTrigger), &[b'C']);
+        assert_eq!(keys(PadControl::RightStick)[0], b'H');
         assert!(!keys(PadControl::RightStick).contains(&1));
         assert!(!keys(PadControl::X).contains(&0x0E));
+        assert!(
+            !map.iter().flat_map(|(_, keys)| keys).any(|key| matches!(key, 0x01..=0x06 | 0x0E | 0x0F)),
+            "no mouse or wheel label in native mode"
+        );
+        // A keyboard binding for RS still comes first.
+        let rebound = native_prompt_keys(&Bound { buttons: &[(b'G', RIGHT_STICK)], axes: &no_axes });
+        let rs = &rebound.iter().find(|(c, _)| *c == PadControl::RightStick).unwrap().1;
+        assert_eq!(&rs[..2], &[b'G', b'H']);
+        // The named keys fire without the overlay mouse: Z/C are LT/RT on
+        // foot and in a vehicle, H is RS.
+        let empty = Bound { buttons: &[], axes: &no_axes };
+        assert_eq!(fallback_with(&[key(b'Z')], VehicleSeat::None, &empty).left_trigger, 1.0);
+        assert_eq!(fallback_with(&[key(b'Z')], VehicleSeat::Driver, &empty).left_trigger, 1.0);
+        assert_eq!(fallback_with(&[key(b'C')], VehicleSeat::Driver, &empty).right_trigger, 1.0);
+        assert_eq!(fallback_with(&[key(b'H')], VehicleSeat::None, &empty).buttons & RIGHT_STICK, RIGHT_STICK);
+    }
+
+    #[test]
+    fn configured_move_and_trigger_keys_fire_and_are_prompted() {
+        // MoveUp=I, MoveDown=J, LT=X, RT=Mouse1+K, MoveLeft=Mouse1 only.
+        // Axes rows in `mnk::AXES` order.
+        let axes = [vec![b'X'], vec![1, b'K'], vec![1], Vec::new(), vec![b'J'], vec![b'I']];
+        let bound = Bound { buttons: &[], axes: &axes };
+        let map = native_prompt_keys(&bound);
+        let keys = |control| &map.iter().find(|(c, _)| *c == control).unwrap().1;
+        assert_eq!(keys(PadControl::LeftStickUp), &[b'I']);
+        assert_eq!(keys(PadControl::LeftStickDown), &[b'J']);
+        assert_eq!(keys(PadControl::LeftTrigger), &[b'X']);
+        assert_eq!(keys(PadControl::RightTrigger), &[b'K'], "the mouse is not advertised");
+        assert_eq!(keys(PadControl::LeftStickLeft), &[b'A'], "a mouse-only row keeps the stock key");
+        assert!(
+            !map.iter().flat_map(|(_, keys)| keys).any(|key| matches!(key, 0x01..=0x06 | 0x0E | 0x0F)),
+            "no mouse or wheel label in native mode"
+        );
+        // The configured keys fire: I is forward on foot and RT in a
+        // vehicle; X/K are the triggers; W no longer moves anything.
+        assert_eq!(fallback_with(&[key(b'I')], VehicleSeat::None, &bound).left_y, 1.0);
+        assert_eq!(fallback_with(&[key(b'I')], VehicleSeat::Driver, &bound).right_trigger, 1.0);
+        assert_eq!(fallback_with(&[key(b'W')], VehicleSeat::None, &bound).left_y, 0.0);
+        assert_eq!(fallback_with(&[key(b'J')], VehicleSeat::Driver, &bound).left_trigger, 1.0);
+        assert_eq!(fallback_with(&[key(b'X')], VehicleSeat::None, &bound).left_trigger, 1.0);
+        assert_eq!(fallback_with(&[key(b'K')], VehicleSeat::None, &bound).right_trigger, 1.0);
+    }
+
+    #[test]
+    fn shipped_axes_keep_stock_keys_in_native_mode() {
+        // LT=Mouse2, RT=Mouse1, Move*=W/S/A/D: no keyboard keys on the
+        // trigger rows, so the stand-in keys fire and are prompted, and the
+        // vehicle W/S roles are unchanged.
+        let axes = [vec![2], vec![1], vec![b'A'], vec![b'D'], vec![b'S'], vec![b'W']];
+        let bound = Bound { buttons: &[], axes: &axes };
+        let map = native_prompt_keys(&bound);
+        let keys = |control| &map.iter().find(|(c, _)| *c == control).unwrap().1;
+        assert_eq!(keys(PadControl::LeftTrigger), &[b'Z']);
+        assert_eq!(keys(PadControl::RightTrigger), &[b'C']);
+        assert_eq!(keys(PadControl::LeftStickUp), &[b'W']);
+        assert_eq!(fallback_with(&[key(b'W')], VehicleSeat::None, &bound).left_y, 1.0);
+        assert_eq!(fallback_with(&[key(b'W')], VehicleSeat::Driver, &bound).right_trigger, 1.0);
+        assert_eq!(fallback_with(&[key(b'S')], VehicleSeat::Driver, &bound).left_trigger, 1.0);
     }
 
     #[test]

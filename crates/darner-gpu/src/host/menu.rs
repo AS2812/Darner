@@ -46,6 +46,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::font::{Canvas, Face, Rgb, border, bpp, glyph, layout_scale, s, shadow, text_px, theme, ui_scale};
+
+/// Publish only after the complete file has been written.
+fn write_complete(path: &Path, text: &str) -> io::Result<()> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+    pending.write_all(text.as_bytes())?;
+    pending.as_file().sync_all()?;
+    pending.persist(path).map(|_| ()).map_err(|error| error.error)
+}
 use super::{Host, HostList, transition};
 
 /// The longest line of text in the box, in characters: what a row does, a note.
@@ -750,6 +760,10 @@ const BINDS_BACK: &str = "BACK TO THE SETTINGS";
 const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
 /// A wait for a key ended because another program came in front ([`binds::Heard::Lost`]).
 const BINDS_LOST: &str = "NOT CHANGED: THE GAME WINDOW WAS NOT IN FRONT";
+/// The note after the first Enter on APPLY PC PRESET: the second one applies it.
+const CONFIRM_PC_PRESET: &str = "ENTER AGAIN: REPLACE BINDINGS WITH PC PRESET";
+/// The note after the first Enter on UNDO PC PRESET: the second one restores.
+const CONFIRM_PC_UNDO: &str = "ENTER AGAIN: RESTORE PREVIOUS BINDINGS";
 const ABOUT_BINDS: [&str; 3] = [
     "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
     "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
@@ -1524,6 +1538,22 @@ pub(super) struct Menu {
     preset_pick: Option<String>,
 }
 
+/// Enter (twice, confirmed) on APPLY/UNDO PC PRESET: the note to show.
+/// The first Enter only asks; the second applies or restores through the
+/// bindings writer, so input takes it at once and prompts need a restart.
+fn apply_note(b: &mut binds::Binds, confirmed: bool) -> String {
+    if !confirmed {
+        return if b.undo.is_some() { CONFIRM_PC_UNDO.to_owned() } else { CONFIRM_PC_PRESET.to_owned() };
+    }
+    if b.undo.is_some() {
+        if b.undo_pc_preset() { "BINDINGS RESTORED: INPUT LIVE, PROMPTS NEED RESTART".to_owned() } else { "COULD NOT SAVE BINDINGS.INI".to_owned() }
+    } else if b.apply_pc_preset() {
+        "PC PRESET APPLIED: INPUT LIVE, PROMPTS NEED RESTART".to_owned()
+    } else {
+        "COULD NOT SAVE BINDINGS.INI".to_owned()
+    }
+}
+
 impl Menu {
     pub(super) fn new() -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
@@ -1600,7 +1630,7 @@ impl Menu {
 
     /// Visible key-binding rows in the current scroll window.
     fn bind_visible_rows(b: &binds::Binds) -> Vec<usize> {
-        let total = binds::ROWS.len() + 1;
+        let total = binds::APPLY_ROW + 1;
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         (first..(first + ROWS).min(total)).collect()
     }
@@ -1731,12 +1761,26 @@ impl Menu {
         let picked = visible.iter().position(|row| *row == b.at);
         let rows = visible
             .iter()
-            .map(|&row| match binds::ROWS.get(row) {
-                Some((name, label)) => {
-                    let value = b.value(name);
-                    Row::Bind { label, value: if value.is_empty() { "NONE".to_owned() } else { value } }
+            .map(|&row| {
+                if row == binds::LABELS_ROW {
+                    Row::Bind {
+                        label: "LABELS (PC PRESET)",
+                        value: if b.pc_actions { "PC ACTIONS".to_owned() } else { "CONTROLLER".to_owned() },
+                    }
+                } else if row == binds::APPLY_ROW {
+                    Row::Bind {
+                        label: if b.undo.is_some() { "UNDO PC PRESET" } else { "APPLY PC PRESET" },
+                        value: "ENTER TWICE".to_owned(),
+                    }
+                } else {
+                    match binds::ROWS.get(row) {
+                        Some((name, _)) => {
+                            let value = b.value(name);
+                            Row::Bind { label: b.shown_label(name), value: if value.is_empty() { "NONE".to_owned() } else { value } }
+                        }
+                        None => Row::Line { text: BINDS_BACK.to_owned(), colour: theme::PINK, strong: true },
+                    }
                 }
-                None => Row::Line { text: BINDS_BACK.to_owned(), colour: theme::PINK, strong: true },
             })
             .collect();
         let note = if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() };
@@ -1755,7 +1799,8 @@ impl Menu {
             }
             binds::Heard::Nothing => return,
         };
-        let (name, label) = binds::ROWS[b.at];
+        let (name, _) = binds::ROWS[b.at];
+        let label = b.shown_label(name);
         let key = binds::name(vk);
         self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
         self.note = self.note.chars().take(COLUMNS as usize).collect();
@@ -1970,16 +2015,7 @@ impl Menu {
         for (k, v) in &kept {
             text.push_str(&format!("{k}={v}\r\n"));
         }
-        let dir = path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        // Publish only after the complete settings file has been written.
-        let mut pending = tempfile::NamedTempFile::new_in(dir)?;
-        pending.write_all(text.as_bytes())?;
-        pending.as_file().sync_all()?;
-        pending.persist(path).map(|_| ()).map_err(|error| error.error)
+        write_complete(path, &text)
     }
 
     fn save_to(&mut self, path: &Path) -> bool {
@@ -2272,7 +2308,7 @@ impl Menu {
                     changed
                 };
                 if row_changed {
-                    if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
+                    if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT, CONFIRM_PC_PRESET, CONFIRM_PC_UNDO].contains(&self.note.as_str()) {
                         self.note.clear();
                     }
                     self.changed = true;
@@ -2346,7 +2382,7 @@ impl Menu {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
             return;
         }
-        let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
+        let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT, CONFIRM_PC_PRESET, CONFIRM_PC_UNDO].contains(&self.note.as_str());
         if confirmed {
             self.note.clear();
         }
@@ -2365,6 +2401,10 @@ impl Menu {
             if hit.row == binds::ROWS.len() {
                 self.binds = None;
                 self.note.clear();
+            } else if hit.row == binds::LABELS_ROW {
+                self.note = b.toggle_labels().to_owned();
+            } else if hit.row == binds::APPLY_ROW {
+                self.note = apply_note(b, confirmed);
             } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::SENSITIVITY) {
                 // Left of the value: down. On it or right of it: up.
                 let step = if hit.x < layout.value_x { -1 } else { 1 };
@@ -2372,7 +2412,8 @@ impl Menu {
                     Some(v) => format!("MOUSE SENSITIVITY: {v}"),
                     None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
                 };
-            } else if let Some((_, label)) = binds::ROWS.get(hit.row) {
+            } else if let Some((name, _)) = binds::ROWS.get(hit.row) {
+                let label = b.shown_label(name);
                 b.listen();
                 self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
             }
@@ -2425,13 +2466,13 @@ impl Menu {
                 let n = self.imports.len() + 1;
                 self.import_at = (self.import_at as isize + dir).rem_euclid(n as isize) as usize;
             } else if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
+                let n = binds::APPLY_ROW + 1;
                 b.at = (b.at as isize + dir).rem_euclid(n as isize) as usize;
             } else {
                 self.at = self.step(dir);
             }
         }
-        if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
+        if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT, CONFIRM_PC_PRESET, CONFIRM_PC_UNDO].contains(&self.note.as_str()) {
             self.note.clear();
         }
         self.changed = true;
@@ -2510,7 +2551,7 @@ impl Menu {
             }
             // Only an Enter right after the first one starts a preload, a clearing or an import
             // (any other key clears the note, so the line picked is the one the note is about).
-            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
+            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT, CONFIRM_PC_PRESET, CONFIRM_PC_UNDO].contains(&self.note.as_str());
             if confirmed {
                 self.note.clear();
             }
@@ -2527,13 +2568,19 @@ impl Menu {
                 continue;
             }
             if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
+                let n = binds::APPLY_ROW + 1;
                 let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
                 if b.waiting.is_none() {
                     match vk {
                         VK_UP => b.at = (b.at + n - 1) % n,
                         VK_DOWN => b.at = (b.at + 1) % n,
                         VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
+                        VK_RETURN | VK_LEFT | VK_RIGHT if b.at == binds::LABELS_ROW => {
+                            self.note = b.toggle_labels().to_owned();
+                        }
+                        VK_RETURN if b.at == binds::APPLY_ROW => {
+                            self.note = apply_note(b, confirmed);
+                        }
                         VK_LEFT | VK_RIGHT if sensitivity => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
                                 Some(v) => format!("MOUSE SENSITIVITY: {v}"),
@@ -2541,7 +2588,8 @@ impl Menu {
                             };
                         }
                         VK_RETURN if !sensitivity => {
-                            let label = binds::ROWS[b.at].1;
+                            let (name, _) = binds::ROWS[b.at];
+                            let label = b.shown_label(name);
                             b.listen();
                             self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
                         }
@@ -2716,12 +2764,66 @@ mod binds {
         (SENSITIVITY, "MOUSE SENSITIVITY"),
     ];
 
+    /// The PC preset's names for the same rows, in the same order (`ROWS`):
+    /// what the key does, grouped by the title control it drives. One row
+    /// per title control, as in `ROWS`: actions that share a control are
+    /// named together on its row, never as separate rebindable rows. Every
+    /// name here is verified in this tree (the `ROWS` labels above, README's
+    /// native mapping, `overlay_mouse_mapping` and the driver tests in
+    /// `gameinput`); controls with no verified action name keep their
+    /// virtual name, and Sprint/Interact are not claimed.
+    pub(super) const PC_ROWS: [(&str, &str); 21] = [
+        ("MoveUp", "MOVE FORWARD"),
+        ("MoveDown", "MOVE BACK"),
+        ("MoveLeft", "MOVE LEFT / STEER"),
+        ("MoveRight", "MOVE RIGHT / STEER"),
+        ("RT", "FIRE / ACCELERATE"),
+        ("LT", "AIM / BRAKE"),
+        ("A", "CONFIRM / SELECT"),
+        ("B", "BACK"),
+        ("X", "X"),
+        ("Y", "ENTER/EXIT VEHICLE"),
+        ("LB", "MENU TAB (LB/RB)"),
+        ("RB", "MENU TAB / HANDBRAKE"),
+        ("LS", "L3 CLICK / HORN (DRIVE)"),
+        ("RS", "R3 CLICK / BEHIND (DRIVE)"),
+        ("Menu", "MENU"),
+        ("View", "VIEW"),
+        ("DpadUp", "D-PAD UP"),
+        ("DpadDown", "D-PAD DOWN"),
+        ("DpadLeft", "D-PAD LEFT"),
+        ("DpadRight", "D-PAD RIGHT"),
+        (SENSITIVITY, "MOUSE SENSITIVITY"),
+    ];
+
+    /// The list row after BACK: the labels toggle. In memory only, while
+    /// this list is open; it is never written to `bindings.ini`.
+    pub(super) const LABELS_ROW: usize = ROWS.len() + 1;
+    /// The list row after the labels toggle: APPLY PC PRESET (or UNDO PC
+    /// PRESET once applied). Applying is confirmed twice and writes a
+    /// backup beside the file first; it never happens on its own.
+    pub(super) const APPLY_ROW: usize = LABELS_ROW + 1;
+
+    /// The PC preset's file: the shipped defaults (`bindings.ini` at the
+    /// repository root, written on first use by `apps/darner/src/play.rs`).
+    /// Applied through `with`, so comments and lines it does not name are
+    /// kept, as is the player's sensitivity. Native input uses the keyboard
+    /// bindings, including movement and triggers; the mouse overlay still
+    /// maps its buttons by context. Legacy input also uses file mouse bindings.
+    /// Input takes the applied file at once (`MNK_BINDINGS_CHANGED`); the
+    /// key-cap prompts are a startup snapshot and need a restart.
+    pub(super) const PC_PRESET_TEXT: &str = include_str!("../../../../bindings.ini");
+
     pub(super) struct Binds {
         file: PathBuf,
         text: String,
         pub(super) at: usize,
         /// Waiting for a key: what was held when the wait began (it must be let go first).
         pub(super) waiting: Option<[bool; 256]>,
+        /// The PC preset's action names instead of the virtual control names.
+        pub(super) pc_actions: bool,
+        /// The backup before the last PC preset apply, for UNDO across menu visits.
+        pub(super) undo: Option<String>,
     }
 
     impl Binds {
@@ -2732,13 +2834,83 @@ mod binds {
 
         /// The bindings in `file`, if it reads.
         pub(super) fn read(file: PathBuf) -> Option<Binds> {
+            let file = std::fs::canonicalize(file).ok()?;
             let text = std::fs::read_to_string(&file).ok()?;
-            Some(Binds { file, text, at: 0, waiting: None })
+            // UNDO is offered only while the file still holds exactly the
+            // preset output regenerated from the backup: any later edit,
+            // here or outside, withdraws it (the backup file stays for
+            // manual rescue).
+            let undo = std::fs::read_to_string(backup_path(&file)).ok()
+                .filter(|previous| *previous != text && apply_preset_text(previous) == text);
+            let pc_actions = undo.is_some();
+            Some(Binds { file, text, at: 0, waiting: None, pc_actions, undo })
         }
 
         #[cfg(test)]
         pub(super) fn of(text: &str) -> Binds {
-            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
+            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None, pc_actions: false, undo: None }
+        }
+
+        /// The line's name in the labels now shown (the PC preset's or the
+        /// virtual control's), for the file line `name`.
+        pub(super) fn shown_label(&self, name: &'static str) -> &'static str {
+            let rows = if self.pc_actions { &PC_ROWS } else { &ROWS };
+            rows.iter().find(|(n, _)| *n == name).map(|(_, l)| *l).unwrap_or(name)
+        }
+
+        /// Switch the labels shown (the PC preset's or the virtual
+        /// controls'), for the labels row. The file is not touched.
+        pub(super) fn toggle_labels(&mut self) -> &'static str {
+            self.pc_actions = !self.pc_actions;
+            if self.pc_actions { "LABELS: PC ACTIONS" } else { "LABELS: CONTROLLER" }
+        }
+
+        /// Apply the PC preset ([`PC_PRESET_TEXT`]) through `with`, in one
+        /// write. The file as it was is written beside it first
+        /// (`<name>.before-pc-preset`, as the settings migration backs up);
+        /// if that backup cannot be written, nothing is applied. Whether
+        /// the write took is what the list shows, as with `set`.
+        pub(super) fn apply_pc_preset(&mut self) -> bool {
+            let Ok(previous) = std::fs::read_to_string(&self.file) else { return false };
+            let text = apply_preset_text(&previous);
+            if previous == text {
+                self.text = previous;
+                self.pc_actions = true;
+                return true;
+            }
+            if super::write_complete(&backup_path(&self.file), &previous).is_err() {
+                return false;
+            }
+            if super::write_complete(&self.file, &text).is_err() {
+                return false;
+            }
+            self.undo = Some(previous);
+            self.text = text;
+            self.pc_actions = true;
+            crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
+            true
+        }
+
+        /// Restore the file text kept by the last apply, in one write. Only
+        /// while the file still holds exactly that apply's output
+        /// (`apply_preset_text` of the kept text): an edit since, here or
+        /// outside the menu, is never clobbered. The backup file stays
+        /// beside the file for manual rescue either way.
+        pub(super) fn undo_pc_preset(&mut self) -> bool {
+            let Some(prev) = self.undo.clone() else { return false };
+            let Ok(current) = std::fs::read_to_string(&self.file) else { return false };
+            if current != apply_preset_text(&prev) {
+                self.text = current;
+                self.undo = None;
+                return false;
+            }
+            if super::write_complete(&self.file, &prev).is_err() {
+                return false;
+            }
+            self.undo = None;
+            self.text = prev;
+            crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
+            true
         }
 
         /// What the file sets `name` to, upper case ("" if nothing).
@@ -2756,6 +2928,11 @@ mod binds {
             let written = std::fs::write(&self.file, &text).is_ok();
             if written {
                 self.text = text;
+                // A normal edit after an apply withdraws UNDO: restoring
+                // would clobber it.
+                if self.undo.as_ref().is_some_and(|prev| self.text != apply_preset_text(prev)) {
+                    self.undo = None;
+                }
                 crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
             }
             written
@@ -2826,6 +3003,30 @@ mod binds {
     fn setting<'a>(line: &'a str, name: &str) -> Option<&'a str> {
         let (k, v) = line.split('#').next()?.split_once('=')?;
         k.trim().eq_ignore_ascii_case(name).then_some(v)
+    }
+
+    /// The backup the PC preset apply writes beside `file` first.
+    fn backup_path(file: &std::path::Path) -> PathBuf {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "bindings.ini".to_owned());
+        file.with_file_name(format!("{name}.before-pc-preset"))
+    }
+
+    /// The PC preset's output for a file holding `original`: every preset
+    /// line through `with` (comments and unmatched lines kept), the
+    /// sensitivity preserved. Pure and repeatable, so UNDO can be offered
+    /// only while the file still holds exactly this output.
+    pub(super) fn apply_preset_text(original: &str) -> String {
+        let mut text = original.to_owned();
+        for line in PC_PRESET_TEXT.lines() {
+            let Some((name, value)) = line.split('#').next().and_then(|l| l.split_once('=')) else {
+                continue;
+            };
+            let name = name.trim();
+            if !name.eq_ignore_ascii_case(SENSITIVITY) {
+                text = with(&text, name, value.trim());
+            }
+        }
+        text
     }
 
     fn with(text: &str, name: &str, value: &str) -> String {
@@ -3386,7 +3587,7 @@ mod tests {
         let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
         let mut measure = Measure::new();
-        for at in 0..=binds::ROWS.len() {
+        for at in 0..=binds::APPLY_ROW {
             menu.binds.as_mut().expect("shown").at = at;
             let lines = menu.lines();
             assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
@@ -3404,6 +3605,103 @@ mod tests {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(drawable(line), "{line}");
         }
+    }
+
+    /// The PC preset names what each row does without adding rebindable rows
+    /// or touching the file: the same file lines, in the same order, with the
+    /// controller names as the default.
+    #[test]
+    fn pc_action_labels_share_the_rows_and_keep_the_file() {
+        assert_eq!(binds::PC_ROWS.iter().map(|(n, _)| *n).collect::<Vec<_>>(), binds::ROWS.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        for (_, label) in binds::PC_ROWS {
+            assert!(label.len() <= COLUMNS as usize && drawable(label), "{label}");
+        }
+        let mut b = binds::Binds::of("RT = Mouse1\nY = F\n");
+        assert_eq!(b.shown_label("RT"), "RT (SHOOT, ACCELERATE)");
+        assert_eq!(b.toggle_labels(), "LABELS: PC ACTIONS");
+        assert_eq!(b.shown_label("RT"), "FIRE / ACCELERATE");
+        assert_eq!(b.shown_label("LT"), "AIM / BRAKE");
+        assert_eq!(b.shown_label("Y"), "ENTER/EXIT VEHICLE");
+        assert_eq!(b.shown_label("LB"), "MENU TAB (LB/RB)");
+        assert_eq!(b.shown_label("RB"), "MENU TAB / HANDBRAKE");
+        assert_eq!(b.shown_label("X"), "X", "no verified action name");
+        assert_eq!((b.value("RT").as_str(), b.value("Y").as_str()), ("MOUSE1", "F"), "the keys are unchanged");
+        assert_eq!(b.toggle_labels(), "LABELS: CONTROLLER");
+        assert_eq!(b.shown_label("RT"), "RT (SHOOT, ACCELERATE)");
+    }
+
+    /// APPLY PC PRESET writes the shipped defaults through the bindings
+    /// writer in one write (comments kept, duplicate lines dropped), backs
+    /// the file up beside it first, and UNDO restores it; a file that
+    /// cannot be backed up is not applied over.
+    #[test]
+    fn applying_the_pc_preset_backs_up_writes_once_and_undoes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("darner-menu-pc-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bindings.ini");
+        let original = "Y = E\n# keep me\nSensitivity = 0.5\nY = G\n";
+        std::fs::write(&file, original).unwrap();
+        let mut b = binds::Binds::read(file.clone()).expect("reads");
+        let count = crate::MNK_BINDINGS_CHANGED.load(Relaxed);
+        assert!(b.apply_pc_preset());
+        assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count + 1, "one write, told once");
+        let applied = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(b.value("Y"), "F");
+        assert_eq!(b.value(binds::SENSITIVITY), "0.5");
+        assert!(applied.contains("# keep me"), "comments are kept");
+        assert_eq!(applied.lines().filter(|l| l.starts_with("Y =")).count(), 1, "duplicates dropped");
+        assert_eq!(std::fs::read_to_string(dir.join("bindings.ini.before-pc-preset")).unwrap(), original, "backup beside the file");
+        let mut b = binds::Binds::read(file.clone()).expect("reads after reopening");
+        assert!(b.undo.is_some() && b.pc_actions);
+        assert!(b.undo_pc_preset());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert!(b.undo.is_none());
+        assert!(binds::Binds::read(file.clone()).unwrap().undo.is_none());
+        assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count + 2);
+        // No backup possible: nothing is applied over.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!b.apply_pc_preset());
+        assert_eq!(b.value("Y"), "E");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UNDO is offered only for the exact preset output: a normal rebind or
+    /// an external edit after the apply withdraws it, and the undo write
+    /// never clobbers either (the backup file stays for manual rescue).
+    #[test]
+    fn undo_is_withdrawn_by_edits_after_the_apply() {
+        let dir = std::env::temp_dir().join(format!("darner-menu-pc-preset-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bindings.ini");
+        let original = "Y = E\nSensitivity = 0.5\n";
+        std::fs::write(&file, original).unwrap();
+        // The regenerated output is repeatable.
+        let expected = binds::apply_preset_text(original);
+        assert_eq!(binds::apply_preset_text(&expected), expected);
+        assert!(expected.contains("Y = F") && expected.contains("Sensitivity = 0.5"), "preset with sensitivity preserved");
+        let mut b = binds::Binds::read(file.clone()).expect("reads");
+        assert!(b.apply_pc_preset());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+        assert!(binds::Binds::read(file.clone()).expect("reopens with undo").undo.is_some());
+        // A normal rebind after the apply withdraws UNDO at once.
+        assert!(b.set("Y", "E"));
+        assert!(b.undo.is_none(), "a normal edit withdraws undo");
+        assert!(!b.undo_pc_preset());
+        assert_eq!(b.value("Y"), "E");
+        assert!(binds::Binds::read(file.clone()).expect("reopens without undo").undo.is_none());
+        // Re-apply, then an external edit: undo refuses, file byte-identical.
+        let before_second = std::fs::read_to_string(&file).unwrap();
+        assert!(b.apply_pc_preset());
+        let external = "Y = Z\nSensitivity = 0.5\n";
+        std::fs::write(&file, external).unwrap();
+        assert!(!b.undo_pc_preset(), "an external edit is not clobbered");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), external, "file untouched, not truncated");
+        assert_eq!(std::fs::read_to_string(dir.join("bindings.ini.before-pc-preset")).unwrap(), before_second, "backup kept for manual rescue");
+        assert!(binds::Binds::read(file.clone()).expect("reopens without undo").undo.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A wait for a key ends when another program comes in front, before any key is asked

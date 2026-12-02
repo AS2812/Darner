@@ -237,6 +237,7 @@ impl Composer {
         overlay: Option<(&ID3D12Resource, DXGI_FORMAT, Placement)>,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        content: Option<[u32; 4]>,
     ) -> windows::core::Result<()> {
         let mut constants = [0u32; CONSTANTS as usize];
         let planes = [Some(base), overlay];
@@ -292,6 +293,10 @@ impl Composer {
                 host.device.CreateShaderResourceView(resource, Some(&desc), at);
             }
             let rtv = host.rtv(Some(back), None);
+            let [left, top, draw_width, draw_height] = content.unwrap_or([0, 0, width, height]);
+            if (draw_width, draw_height) != (width, height) {
+                list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+            }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
@@ -302,16 +307,18 @@ impl Composer {
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
             list.RSSetViewports(&[D3D12_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
+                TopLeftX: left as f32,
+                TopLeftY: top as f32,
+                Width: draw_width as f32,
+                Height: draw_height as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]);
             list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                left: left as i32,
+                top: top as i32,
+                right: (left + draw_width) as i32,
+                bottom: (top + draw_height) as i32,
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
@@ -674,6 +681,7 @@ mod tests {
                     Some((&overlay, format, Placement::WHOLE)),
                     &output,
                     (3, 1),
+                    None,
                 )
                 .unwrap();
             crate::barstat::rb(cmds, &[crate::host::transition(
@@ -742,11 +750,12 @@ mod tests {
             };
             resource.unwrap()
         };
-        let mut shown = |placement: Placement| -> [u8; 8] {
+        let mut shown = |placement: Placement, content: Option<[u32; 4]>| -> Vec<u8> {
             let list = host.new_list().unwrap();
             // Red, green, blue, white.
             let base = texture(4);
-            let output = texture(2);
+            let width = if content.is_some() { 4 } else { 2 };
+            let output = texture(width);
             let (target, read) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             let cmds = &list.list;
             // SAFETY: an open list and live textures of ours.
@@ -758,7 +767,7 @@ mod tests {
                     cmds.ClearRenderTargetView(rtv, color, Some(&[rect]));
                 }
                 cmds.ResourceBarrier(&[crate::host::transition(&base, target, read)]);
-                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1)).unwrap();
+                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (width as u32, 1), content).unwrap();
                 cmds.ResourceBarrier(&[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
                 list.close();
@@ -767,7 +776,7 @@ mod tests {
                 let mut mapped = std::ptr::null_mut();
                 buffer.Map(0, None, Some(&mut mapped)).unwrap();
                 let start = mapped.cast::<u8>().add(footprint.Offset as usize);
-                let pixels = std::slice::from_raw_parts(start, 8).try_into().unwrap();
+                let pixels = std::slice::from_raw_parts(start, width as usize * 4).to_vec();
                 buffer.Unmap(0, None);
                 eprintln!("crop-readback {pixels:?}");
                 pixels
@@ -775,24 +784,30 @@ mod tests {
         };
         // Texels 1 and 2 (green, blue) over the two pixels of the screen.
         assert_eq!(
-            shown(Placement { source: Some([1, 0, 3, 1]), dest: None }),
+            shown(Placement { source: Some([1, 0, 3, 1]), dest: None }, None),
             [0, 255, 0, 255, 0, 0, 255, 255]
         );
         // The first texel alone, in the right half: black, then red.
         assert_eq!(
-            shown(Placement { source: Some([0, 0, 1, 1]), dest: Some([0.5, 0.0, 1.0, 1.0]) }),
+            shown(Placement { source: Some([0, 0, 1, 1]), dest: Some([0.5, 0.0, 1.0, 1.0]) }, None),
             [0, 0, 0, 255, 255, 0, 0, 255]
         );
         // Linear filtering inside a three-texel crop still mixes neighbours.
         assert_eq!(
-            shown(Placement { source: Some([0, 0, 3, 1]), dest: None }),
+            shown(Placement { source: Some([0, 0, 3, 1]), dest: None }, None),
             [191, 64, 0, 255, 0, 64, 191, 255]
         );
         // Enlarge the green texel to fill the screen. Neither excluded
         // neighbour (red on its left, blue on its right) belongs in it.
         assert_eq!(
-            shown(Placement { source: Some([1, 0, 2, 1]), dest: None }),
+            shown(Placement { source: Some([1, 0, 2, 1]), dest: None }, None),
             [0, 255, 0, 255, 0, 255, 0, 255]
+        );
+        // A 2:1 title in a 4:1 output: the two title pixels keep their
+        // proportions and the surrounding pixels are cleared to black.
+        assert_eq!(
+            shown(Placement { source: Some([0, 0, 2, 1]), dest: None }, Some([1, 0, 2, 1])),
+            [0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255]
         );
     }
 }

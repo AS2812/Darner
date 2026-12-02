@@ -352,6 +352,8 @@ Texture2D<float> depth : register(t0);
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
+// The extra element is set by a completed gather, before consumers read it.
+#define POINTS_READY (PX * PY * 3)
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -382,14 +384,23 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared float3 room_sum[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(64, 1, 1)]
+void mean(uint lane : SV_GroupIndex) {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    for (uint i = lane; i < CELLS; i += 64) sum += cells[i].rgb;
+    room_sum[lane] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32; stride != 0; stride >>= 1) {
+        if (lane < stride) room_sum[lane] += room_sum[lane + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0) {
+        float4 was = cells[CELLS];
+        float3 now = room_sum[0] / CELLS;
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    }
 }
 #endif
 
@@ -407,6 +418,9 @@ void place(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+    // Recording a keep does not mean it has executed before this list.
+    // Do not publish points derived from unwritten radiance cells.
+    if (cells[CELLS].a == 0.0) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -433,6 +447,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
 }
 #endif
 
@@ -447,11 +462,17 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
+    float4 room = cells[CELLS];
+    if (room.a == 0.0) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    // Air can resolve before the first surface gather. Unwritten points are
+    // zero, not evidence that the air should turn black.
+    float3 seen_there = points[POINTS_READY].x > 0.0
+        ? float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w)
+        : room.rgb;
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -470,6 +491,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
@@ -519,16 +541,21 @@ RWTexture2D<float3> reflected : register(u0);
 // The same image where the scene's depth was not among the program's tables
 // (no point, no normal, so no reflected direction): each texel takes the
 // light the points around the surface seen there hold, whatever its
-// direction, and the room's slow mean before any point was gathered
-// (`strength`: 1 once they were). `level` and `constant` as above.
+// direction, and the room's slow mean before any point was gathered.
+// `level` and `constant` as above.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void bound_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float3 found = cells[CELLS].rgb;
-    if (strength > 0.0) {
+    float4 room = cells[CELLS];
+    // This follows the title's CS_RayMiss dispatch. Until the room is ready,
+    // preserve the UAV as that dispatch and earlier work left it; an indirect
+    // dispatch may have zero work and need not write every pixel.
+    if (room.a == 0.0) return;
+    float3 found = room.rgb;
+    if (points[POINTS_READY].x > 0.0) {
         uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
         uint at0 = (q.y * PX + q.x) * 3;
         float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
@@ -594,6 +621,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         light[p] = pack(found);
         return;
     }
+    // The estimate is unavailable until a keep and gather have executed.
+    // Leave the title's light alone, including the traced light in RT mode.
+    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
@@ -670,7 +700,7 @@ const LEAST: usize = 13;
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -906,10 +936,6 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the points have been gathered once (by either stand-in): what
-/// [`without_depth`] may read of them.
-static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// `DARNER_AMBIENT_SPECULAR_BOUND=1` (off by default): a dispatch of the miss
 /// program whose tables hold the rays' image and no depth of the picture is
 /// followed all the same, by [`without_depth`].
@@ -938,11 +964,10 @@ pub(crate) struct Views {
     pub(crate) depth_size: [u32; 2],
 }
 
-/// For the line every ten seconds: what the stand-in for reflections did.
+/// For the line every ten seconds: reflection stand-in work recorded on the CPU.
 struct Said {
-    /// Dispatches of the miss program it followed, frames they were in,
-    /// and those it left as they were: of water, and before a frame's
-    /// light was kept (or no tables).
+    /// Miss dispatches followed by a recorded directional pass, observed
+    /// frame tokens, unsupported layers, and dispatches without usable views.
     ran: AtomicU64,
     frames: AtomicU64,
     water: AtomicU64,
@@ -964,7 +989,7 @@ static SAID_MISS: Said = Said {
     layers: AtomicU64::new(0),
 };
 
-/// What came of a dispatch of the miss program, counted for the line.
+/// What was recorded after a miss dispatch, counted for the line.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum MissNote {
     Ran(u32),
@@ -974,8 +999,7 @@ pub(crate) enum MissNote {
     Bound,
 }
 
-/// Counts what came of a dispatch of the miss program; every ten seconds an
-/// info line says it, so a run shows that the stand-in ran and where.
+/// Counts recording decisions, not GPU execution or readiness.
 pub(crate) fn note_miss(note: MissNote) {
     use AtomicOrdering::Relaxed;
     if specular().is_none() {
@@ -1021,10 +1045,10 @@ pub(crate) fn note_miss(note: MissNote) {
     let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
     tracing::info!(
         "a stand-in for reflections (DARNER_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
-         {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
-         and {} before a frame's light was kept left as the title had them; {} without a depth among their tables \
-         given the light around instead, whatever its direction (DARNER_AMBIENT_SPECULAR_BOUND=1: now {})",
+         {} observed frame tokens, {} CS_RayMiss dispatches followed by a recorded directional estimate pass \
+         (surfaces: {}); {} unsupported-layer dispatches and {} without usable views left without a pass; \
+         {} depth-free estimate passes recorded (DARNER_AMBIENT_SPECULAR_BOUND=1: now {}). \
+         Recorded passes may leave the title's output unchanged when GPU data is not ready; execution is not counted",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
@@ -1044,13 +1068,15 @@ pub(crate) fn note_miss(note: MissNote) {
 /// the room's slow mean before any were gathered. The screen-space resolve
 /// that comes next still writes what it found over it, as after [`after`].
 /// Replaces the list's compute root signature and pipeline; false if it
-/// recorded nothing (the switch is off, or no frame's light was kept yet).
+/// recorded nothing. Until a keep executes, the shader preserves the image
+/// left by preceding work, including the recorded miss dispatch. That dispatch
+/// can be indirect or cover only part of the image, so this is not a claim
+/// that every texel was written.
 pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
-    use std::sync::atomic::Ordering;
     let Some(Specular { share, sky }) = specular() else {
         return false;
     };
-    if !bound_asked() || !KEPT.load(Ordering::Relaxed) {
+    if !bound_asked() {
         return false;
     }
     let Some(pass) = pass() else {
@@ -1065,21 +1091,20 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
             size = ?views.size,
             share,
             sky,
-            "a stand-in for reflections without the scene's depth (DARNER_AMBIENT_SPECULAR_BOUND=1)"
+            "recording a stand-in for reflections without the scene's depth (DARNER_AMBIENT_SPECULAR_BOUND=1); GPU readiness determines whether it writes"
         );
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
     let mut words = [0u32; 12];
-    for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
+    for (to, v) in words.iter_mut().zip([share, sky]) {
         *to = v.to_bits();
     }
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
-    // has just written the image through this view, so its texture is in the
-    // state the view needs; the pass reads no depth (the table is given the
-    // image's view, as the keep is: `draw.rs`); buffers the list keeps.
+    // has just used this UAV view, so its texture is in the state the view
+    // needs. The pass reads no depth (the table is given the image's view, as
+    // the keep is: `draw.rs`); buffers the list keeps.
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
@@ -1113,13 +1138,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
     };
-    let estimate = role == Role::Miss || constant == 0.0;
-    if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
-        if role == Role::Miss {
-            note_miss(MissNote::NotReady);
-        }
-        return false;
-    }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
@@ -1128,7 +1146,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 5 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            tracing::info!(?role, size = ?views.size, level, constant, "recording a stand-in for the indirect light; GPU readiness may prevent a write");
         }
     }
     list.keep(&pass.cells);
@@ -1176,7 +1194,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
-                    GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1185,7 +1202,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
                 run(&pass.gather, 20, 45, 1);
-                GATHERED.store(true, Ordering::Relaxed);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -1196,6 +1212,26 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimate_availability_is_checked_on_the_gpu() {
+        let section = |start: &str, end: &str| SOURCE.split_once(start).unwrap().1.split_once(end).unwrap().0;
+        let gather = section("void gather(", "#endif");
+        assert!(gather.find("if (cells[CELLS].a == 0.0) return;").unwrap()
+            < gather.find("points[POINTS_READY] =").unwrap());
+        for (start, end) in [("void reflect_light(", "#endif"), ("void raise(", "#endif")] {
+            let shader = section(start, end);
+            assert!(shader.contains("if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;"));
+        }
+        let raise = section("void raise(", "#endif");
+        assert!(raise.find("if (constant > 0.0)").unwrap() < raise.find("points[POINTS_READY].x == 0.0").unwrap());
+        for start in ["void clear_air(", "void bound_light("] {
+            let shader = section(start, "#endif");
+            assert!(shader.contains("if (room.a == 0.0) return;"));
+            assert!(shader.contains("points[POINTS_READY].x > 0.0"));
+        }
+        assert_eq!(POINT_BYTES, (160 * 90 * 3 + 1) * 16);
+    }
 
     /// Every pass compiles: one that did not would take the stand-in away
     /// at the first frame (and the one without a depth, itself alone).
@@ -1714,6 +1750,8 @@ mod tests {
                         4,
                     );
                 }
+                // The synthetic points above represent a completed gather.
+                floats.add((count - 1) * 4).write(1.0);
                 up_points.Unmap(0, None);
 
                 let heap: ID3D12DescriptorHeap = harness
@@ -1799,8 +1837,23 @@ mod tests {
                 ]);
                 harness.submit_and_wait();
 
-                for scrub_on in [false, true] {
+                for (ready, scrub_on) in [(false, false), (true, false), (true, true)] {
                     let list = &harness.list;
+                    let ready_at = POINT_BYTES - 16;
+                    up_points.Map(0, None, Some(&mut ptr)).unwrap();
+                    ptr.cast::<u8>().add(ready_at as usize).cast::<f32>().write(f32::from(u8::from(ready)));
+                    up_points.Unmap(0, None);
+                    crate::barstat::rb(list, &[transition(
+                        &pass.points,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    list.CopyBufferRegion(&pass.points, ready_at, &up_points, ready_at, 16);
+                    crate::barstat::rb(list, &[transition(
+                        &pass.points,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
                     list.CopyTextureRegion(
                         &sub(&light),
                         0,
@@ -1867,6 +1920,10 @@ mod tests {
                     for (i, &(name, input_rgb, scrub_off, scrub_when_on)) in
                         inputs.iter().enumerate()
                     {
+                        if !ready {
+                            assert_eq!(got[i], pack_rgb9e5(input_rgb), "{label}: unavailable ambient estimate overwrote {name}");
+                            continue;
+                        }
                         let out_rgb = unpack_rgb9e5(got[i]);
                         let should_scrub = if scrub_on { scrub_when_on } else { scrub_off };
                         let want = if should_scrub {
