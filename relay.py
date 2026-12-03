@@ -82,7 +82,7 @@ class Relay:
         ):
             return
         text = message.get("content") or ""
-        link = re.escape(self.release_prefix + tag)
+        link = "(?i:" + re.escape(self.release_prefix) + ")" + re.escape(tag)
         if not re.search(link + r"(?=$|[\s>?&#)\]])", text):
             return
         for attachment in message.get("attachments") or []:
