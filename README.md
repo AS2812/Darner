@@ -2300,6 +2300,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
+- [docs/ab-testing.md](docs/ab-testing.md): how to A/B a change and measure a
+  frame-rate difference in a way others can repeat.
 - [docs/unified-memory-classes.md](docs/unified-memory-classes.md): copy-back
   by memory class (opt-in switches that skip copying back what the title does
   not read).

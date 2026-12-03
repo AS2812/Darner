@@ -1,0 +1,117 @@
+# How to A/B a change
+
+A way to say "this setting is faster (or slower) by N fps" that others can
+repeat. One run says almost nothing: the same scene moves a fps or more from
+one start to the next. This page uses only what Darner already logs and reads.
+
+## Why A B B A
+
+Runs drift. The card and CPU warm up and clock down, Windows does background
+work, the shader and pipeline caches fill, and the game's own memory settles.
+If you run A three times and then B three times, the drift lands on B. Run the
+arms in the order **A B B A** (or A B B A A B B A for more runs): drift that is
+steady over time then hits both arms alike and cancels in the means.
+
+## Before the first run
+
+1. **Warm up first, and do not count it.** Start once with the exact settings
+   you will test, reach the spot, and stay a few minutes so shaders are
+   translated and pipelines built (the `WHAT LIMITS FPS (F2)` line tells you
+   when shaders are still being made). Repeat after anything that changes
+   shaders, the driver, or the build: the first run after one is a warm-up.
+   Settings that change shaders (README: "makes the shaders build again") need
+   their own warm-up for each arm.
+2. **Same build, same save, same place.** Compare only runs of one
+   `darner.exe`. Start each run from the same save, stand in the same place or
+   walk the same route, and measure for a fixed time (3 to 5 minutes is
+   enough). `DARNER_KEYS` with `DARNER_KEYS_FROM=world` presses keys at set
+   seconds counted from the first world frame, so a route starts the same way
+   whatever loading took. `DARNER_EXIT_AFTER_WORLD_S=<n>` ends the run `n`
+   seconds after the world was first drawn, so every run has the same length.
+3. **Change one thing.** Put the one setting in `darner-settings.txt`
+   (or pass `--set DARNER_NAME=value`) for B, and leave everything else
+   alone, including frame generation, the frame rate cap and the screen
+   mode. Settings are read when the game starts, so **restart between arms**.
+   Frame generation: leave it off for the test, or say it was on. The `N fps`
+   line counts the frames the game renders, not the ones frame generation
+   adds.
+4. **A quiet PC.** No builds, downloads or other games, the same power plan,
+   the same window state (in front, same size). Let the card cool for a minute
+   between runs, and note the temperature if you can.
+
+## What to read from the log
+
+The play log is in `%LOCALAPPDATA%\darner\logs\` (or under `DARNER_HOME`).
+Two lines matter:
+
+- Every 5 s: `<N> fps, <M> ms/frame (...), <D> draws/frame, ...`. This is the
+  average over those seconds. Take the lines from your fixed window (for
+  example the last 180 s of the run) and average their `fps`.
+- Every second: `frame times: <n> frames, median .. ms, p95 .., p99 .., longest ..`.
+  The p99 is the "1 % low" of that second: `1000 / p99` is the 1 % low in fps.
+  Average the p99 values over the same window.
+
+For an exact 1 % low over a whole run, set `DARNER_BENCH_CSV=<new file>`: one
+row per frame, and the file must not exist yet. Sort the frame times and take
+the 99th percentile. The diagnostics build's `scripts\bench.ps1` does these
+sums and prints a table (average fps, p99, 1 % low); it needs that build.
+
+Ignore a pair of runs whose `draws/frame` differ by more than about 10 %: the
+scene was not the same, so the fps is not comparable.
+
+## How to compare
+
+Use at least two runs per arm, in the order A B B A.
+
+1. `A` = the mean of the A runs' average fps; `B` = the same for B. The 1 % low
+   the same way.
+2. **Noise floor** = the spread between runs of the same arm (the difference
+   between the two A runs, and between the two B runs). Take the larger one.
+3. If `|A - B|` is not clearly bigger than the noise floor, the result is **no
+   change we could measure**. Do not call it a win or a loss. Say what the
+   noise was, and that a smaller effect needs more runs or a longer window.
+4. Look at the slope: if fps climbs or falls steadily through a run, it had
+   not settled (still warming up, or throttling). Throw that run out and do it
+   again; do not pick which runs count after you see the numbers. Decide the
+   window and the number of runs before you start.
+
+In a single run, `DARNER_HOT_AB=<file>` switches some settings while the game
+runs: edit the file's `DARNER_NAME=value` lines, and the log gets
+`hot-ab: segment N starts` and `hot-ab: segment N (...) frames .. median ..
+ms p90 .. ms` lines per segment. Only settings that are read live follow it
+(the check is in each setting's code, not the settings list), and settings that
+change shaders or are read once at start do not. `DARNER_AB=<seconds>,<name>,..`
+does the same on a timer in diagnostics builds. Use either only for a setting
+you know follows it, and check the log that it did.
+
+## What to put in an issue or pull request
+
+- The build or commit, and whether it is release or diagnostics.
+- GPU and driver version, CPU, RAM, Windows version, screen resolution, and
+  whether the card is the one that shows the picture.
+- The settings that differ between A and B (the exact lines), and the rest of
+  `darner-settings.txt` if it is not empty.
+- The place and route, the run length, how long the warm-up was, the order of
+  the runs, and which window was counted.
+- The four numbers: mean fps A, mean fps B, and the 1 % low for each, plus the
+  spread inside each arm (the noise floor) and the number of runs.
+- What you did not test. Do not state a speed-up that is inside the noise.
+
+## Common traps
+
+- Counting the first run after a build, a driver update or a shader-changing
+  setting. It is a warm-up.
+- Measuring while something else works: a build, a download, an update, a
+  second program on the GPU, a game still loading.
+- Different scenes: the character moved, or time of day, weather or crowds
+  differ. Compare `draws/frame`.
+- A different launch path. `darner.exe play` applies its own default settings
+  (README, settings tables); a script or a plain `run` may start with different
+  ones. Test the way users start the game and say which way you used.
+- Changing two things at once, or leaving a setting from an earlier test in
+  `darner-settings.txt`.
+- Frame rate cap or frame generation changing between arms, so the fps limit
+  is the cap and not the game.
+- Looking at one run, one average, or the best of several. Report all runs.
+- Reading a log line from the wrong time: the loading screens and menus run at
+  other frame rates; count only the window in the world.
