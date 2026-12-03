@@ -72,9 +72,12 @@ impl Placement {
         self.uv(width, height) == [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
     }
 
-    /// A legacy 16:9 interface filling a wide output needs a centered
-    /// destination at its own aspect. Explicitly positioned planes keep
-    /// the title's placement.
+    /// A legacy 16:9 interface filling an output of another shape needs a
+    /// centered destination at its own aspect: the full height on a wider
+    /// output (21:9), the full width on a narrower one (16:10, 4:3), where
+    /// stretched over the whole screen its right side ran off the picture
+    /// (the button prompts at the bottom right, 2304x1440, 2026-12-02).
+    /// Explicitly positioned planes keep the title's placement.
     pub(crate) fn center_legacy_ui(
         self,
         surface: (u64, u32),
@@ -86,16 +89,24 @@ impl Placement {
         let (source_width, source_height) = self.source.map_or(surface, |[l, t, r, b]| {
             ((r - l) as u64, (b - t) as u32)
         });
-        let band = (u64::from(height) * 16 + 4) / 9;
-        if source_height == 0 || source_width * 9 != u64::from(source_height) * 16
-            || band == 0 || band >= u64::from(width)
-        {
+        if source_height == 0 || source_width * 9 != u64::from(source_height) * 16 || width == 0 || height == 0 {
             return None;
         }
-
-        let left = (u64::from(width) - band) / 2;
+        let band = (u64::from(height) * 16 + 4) / 9;
+        if band < u64::from(width) {
+            let left = (u64::from(width) - band) / 2;
+            return Some(Self {
+                dest: Some([left as f32 / width as f32, 0.0, (left + band) as f32 / width as f32, 1.0]),
+                ..self
+            });
+        }
+        let band = (u64::from(width) * 9 + 8) / 16;
+        if band >= u64::from(height) {
+            return None;
+        }
+        let top = (u64::from(height) - band) / 2;
         Some(Self {
-            dest: Some([left as f32 / width as f32, 0.0, (left + band) as f32 / width as f32, 1.0]),
+            dest: Some([0.0, top as f32 / height as f32, 1.0, (top + band) as f32 / height as f32]),
             ..self
         })
     }
@@ -1141,6 +1152,12 @@ mod placement_tests {
         let fitted = overlay.center_legacy_ui((3840, 2160), (3840, 1080)).unwrap();
         assert_eq!(fitted.uv(3840, 2160), [0.0, 0.0, 1.0, 1.0, 0.25, 0.0, 0.75, 1.0]);
         assert_eq!(overlay.center_legacy_ui((3840, 2160), (2560, 1440)), None);
+        // Narrower outputs: the full width, centered top to bottom.
+        let tall = overlay.center_legacy_ui((3840, 2160), (1920, 1440)).unwrap();
+        assert_eq!(tall.uv(3840, 2160), [0.0, 0.0, 1.0, 1.0, 0.0, 0.125, 1.0, 0.875]);
+        let sixteen_ten = overlay.center_legacy_ui((3840, 2160), (2304, 1440)).unwrap().uv(3840, 2160);
+        assert_eq!(&sixteen_ten[..5], &[0.0, 0.0, 1.0, 1.0, 0.0]);
+        assert!((sixteen_ten[5] - 72.0 / 1440.0).abs() < 1e-6 && (sixteen_ten[7] - 1368.0 / 1440.0).abs() < 1e-6, "{sixteen_ten:?}");
         assert_eq!(Placement::WHOLE.center_legacy_ui((3840, 1080), (3840, 1080)), None);
         let placed = Placement { dest: Some([0.25, 0.25, 0.75, 0.75]), ..overlay };
         assert_eq!(placed.center_legacy_ui((3840, 2160), (3840, 1080)), None);
