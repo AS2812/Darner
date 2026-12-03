@@ -98,6 +98,15 @@ pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
     }
 }
 
+/// The driver version of the card `hardware_adapter` takes, as the system counts it
+/// (what `HostPipelines` keeps its library by); 0: no adapter or not known. Used to
+/// key the preload's "done" mark by content (`DARNER_WARM_SHARED=1`).
+pub fn adapter_driver() -> i64 {
+    let Some((adapter, _, _)) = hardware_adapter() else { return 0 };
+    // SAFETY: a plain query on a live adapter.
+    unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0)
+}
+
 /// Own memory from which a card counts as one of its own, not an integrated GPU.
 const CARD_MEMORY: u64 = 2 << 30;
 
