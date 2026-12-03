@@ -42,7 +42,8 @@ fn allow_modded() -> bool {
 }
 
 /// The output size. `DARNER_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
-/// 720..=4320, multiples of 8). Otherwise 2560x1440, or with
+/// 720..=4320, multiples of 8). Then `DARNER_ASPECT` (F1, ASPECT RATIO) picks
+/// a shape at 1440 lines ([`for_aspect`]). Otherwise 2560x1440, or with
 /// `DARNER_NATIVE_WIDE=1` the shape of the main monitor: 2560x1440 on a
 /// 16:9 one, and on a wider one with at least 1440 lines 1440 lines with the
 /// width of that shape, so the title draws a picture of the monitor's shape
@@ -78,6 +79,7 @@ pub(super) fn size() -> (u32, u32) {
                 );
                 DEFAULT
             }
+            _ if let Some(size) = std::env::var("DARNER_ASPECT").ok().as_deref().and_then(for_aspect) => size,
             // The monitor's shape only with DARNER_NATIVE_WIDE=1. A wider
             // output (3440x1440) broke the picture past 2560 columns while
             // the title's upscaler and window stayed 2560 wide (a seam at
@@ -113,6 +115,21 @@ fn held_to_1440((w, h): (u32, u32)) -> Option<(u32, u32)> {
     let width = (u64::from(DEFAULT.1) * u64::from(w) / u64::from(h)) as u32 / 8 * 8;
     let size = (width, DEFAULT.1);
     (usable(size) && starts(size)).then_some(size)
+}
+
+/// The output size for a `DARNER_ASPECT` value: the shape at 1440 lines,
+/// whatever the monitor's shape (a picture of another shape than the monitor
+/// is shown at its own shape, with black bars). 21:9 is 3440x1440, the size
+/// of nearly every 21:9 monitor (43:18). Empty or unknown values: `None`, so
+/// [`size`] goes on as before.
+fn for_aspect(value: &str) -> Option<(u32, u32)> {
+    match value.trim() {
+        "16:9" => Some(DEFAULT),
+        "16:10" => Some((2304, 1440)),
+        "21:9" => Some((3440, 1440)),
+        "4:3" => Some((1920, 1440)),
+        _ => None,
+    }
 }
 
 fn usable((w, h): (u32, u32)) -> bool {
@@ -462,6 +479,19 @@ mod tests {
     /// With the retail executable named by `DARNER_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1440p
     /// output needs, for both scene sizes; without it, nothing is checked.
+    #[test]
+    fn each_aspect_is_its_shape_at_1440_lines() {
+        for (value, size) in [("16:9", (2560, 1440)), ("16:10", (2304, 1440)), ("21:9", (3440, 1440)), ("4:3", (1920, 1440))] {
+            assert_eq!(for_aspect(value), Some(size));
+            assert!(usable(size), "{value}");
+            assert_eq!(size.1, 1440);
+        }
+        assert_eq!(for_aspect(" 21:9 "), Some((3440, 1440)));
+        for value in ["", "auto", "32:9", "16x9"] {
+            assert_eq!(for_aspect(value), None, "{value}");
+        }
+    }
+
     #[test]
     fn the_output_follows_the_monitor_shape() {
         assert_eq!(for_monitor((1920, 1080)), (2560, 1440));
