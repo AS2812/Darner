@@ -2238,13 +2238,12 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     mark_path(home, program).filter(|mark| !mark.is_file())
 }
 
-/// `DARNER_WARM_SHARED=1` (in this start's settings or the environment): the
-/// preload's marks leave the program out (see `warm::run`, "Warm once per translator").
+/// `DARNER_WARM_SHARED=1` in this start's settings: the preload's marks leave the program
+/// out (see `warm::run`, "Warm once per translator"). Settings only: `prepare` clears every
+/// `DARNER_*` variable of the environment and sets these, so `warm::shared_on` (environment)
+/// reads the same value afterwards; an environment value not in the settings is cleared.
 fn shared_marks(s: &BTreeMap<String, String>) -> bool {
-    match s.get("DARNER_WARM_SHARED") {
-        Some(v) => v == "1",
-        None => crate::warm::shared_on(),
-    }
+    s.get("DARNER_WARM_SHARED").is_some_and(|v| v == "1")
 }
 
 /// The file that says a preload finished for this translator, card and driver,
@@ -3025,6 +3024,8 @@ mod tests {
         let off = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "0".to_owned())]);
         assert!(shared_marks(&on));
         assert!(!shared_marks(&off));
+        // Not in the settings: the environment's value is cleared by `prepare`, so it counts for nothing.
+        assert!(!shared_marks(&BTreeMap::new()));
     }
 
     /// The default bindings are written where there is no file, and a file that is there is

@@ -99,8 +99,11 @@ pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
 }
 
 /// The driver version of the card `hardware_adapter` takes, as the system counts it
-/// (what `HostPipelines` keeps its library by); 0: no adapter or not known. Used to
-/// key the preload's "done" mark by content (`DARNER_WARM_SHARED=1`).
+/// (as `Host::driver` in darner-gpu gives it, which the warm marks in `pipeline/known.rs` hash;
+/// the runtime itself refuses a stored library from another driver); 0: no adapter or not known.
+/// Used to key the preload's "done" mark by content (`DARNER_WARM_SHARED=1`). Both take
+/// `hardware_adapter()`; they differ only if the host's `D3D12CreateDevice` on it fails and it
+/// falls back to the default adapter.
 pub fn adapter_driver() -> i64 {
     let Some((adapter, _, _)) = hardware_adapter() else { return 0 };
     // SAFETY: a plain query on a live adapter.
