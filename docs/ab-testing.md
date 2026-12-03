@@ -10,7 +10,9 @@ Runs drift. The card and CPU warm up and clock down, Windows does background
 work, the shader and pipeline caches fill, and the game's own memory settles.
 If you run A three times and then B three times, the drift lands on B. Run the
 arms in the order **A B B A** (or A B B A A B B A for more runs): drift that is
-steady over time then hits both arms alike and cancels in the means.
+steady over time then hits both arms alike and cancels in the means. With three
+or more arms use **A B C C B A**, not A B C A B C, where A is always earlier
+than C in every round.
 
 ## Before the first run
 
@@ -24,7 +26,7 @@ steady over time then hits both arms alike and cancels in the means.
 2. **Same build, same save, same place.** Compare only runs of one
    `darner.exe`. Start each run from the same save, stand in the same place or
    walk the same route, and measure for a fixed time (3 to 5 minutes is
-   enough). `DARNER_KEYS` with `DARNER_KEYS_FROM=world` presses keys at set
+   enough; see "Standing still or moving" below). `DARNER_KEYS` with `DARNER_KEYS_FROM=world` presses keys at set
    seconds counted from the first world frame, so a route starts the same way
    whatever loading took. `DARNER_EXIT_AFTER_WORLD_S=<n>` ends the run `n`
    seconds after the world was first drawn, so every run has the same length.
@@ -52,12 +54,30 @@ Two lines matter:
   Average the p99 values over the same window.
 
 For an exact 1 % low over a whole run, set `DARNER_BENCH_CSV=<new file>`: one
-row per frame, and the file must not exist yet. Sort the frame times and take
-the 99th percentile. The diagnostics build's `scripts\bench.ps1` does these
-sums and prints a table (average fps, p99, 1 % low); it needs that build.
+row per rendered frame (generated frames are not rows), and the file must not
+exist yet. Sort `frame_ms` and take the 99th percentile; the 1 % low is
+`1000 / p99`, the same meaning as above (not the average of the slowest 1 %).
+The file has about 100 columns, documented at the top of
+`crates/darner-gpu/src/bench.rs`. The few that matter here: `elapsed_ms`
+(cut a window by it), `frame_ms`, `prep_ms` (the layer's preparing) against
+the `card_*` columns such as `card_idle_ms` (the card's side), and for texture
+lag `tex_due_layer_late` and `tex_oldest_due_frames`. The diagnostics build's
+`scriptsench.ps1` runs the game unattended and prints a table (average fps,
+p99, 1 % low), plus pauses and hitches per minute; it needs that build.
 
 Ignore a pair of runs whose `draws/frame` differ by more than about 10 %: the
 scene was not the same, so the fps is not comparable.
+
+## Standing still or moving
+
+Standing at a fixed spot is the low-noise check for draw and CPU changes. It
+hides texture-streaming lag, because nothing new is needed. For a texture or
+memory change add a moving arm: record a walk once with
+`DARNER_INPUT_RECORD=<file>` (it writes the pads' readings, so use a
+controller) and replay it in every run with `DARNER_INPUT_REPLAY=<file>`, or
+press keys with `DARNER_KEYS` and `DARNER_KEYS_FROM=world`. Expect more noise
+than standing still, since traffic and crowds differ between runs: use more
+runs, and look at the texture-late columns above as well as fps.
 
 ## How to compare
 
@@ -93,6 +113,7 @@ you know follows it, and check the log that it did.
   `darner-settings.txt` if it is not empty.
 - The place and route, the run length, how long the warm-up was, the order of
   the runs, and which window was counted.
+- Whether the run was standing or moving, and if moving, the route.
 - The four numbers: mean fps A, mean fps B, and the 1 % low for each, plus the
   spread inside each arm (the noise floor) and the number of runs.
 - What you did not test. Do not state a speed-up that is inside the noise.
@@ -103,6 +124,8 @@ you know follows it, and check the log that it did.
   setting. It is a warm-up.
 - Measuring while something else works: a build, a download, an update, a
   second program on the GPU, a game still loading.
+- `DARNER_REMOTE` needs a build with the `bench-remote` cargo feature, which is
+  not in releases. Compare fps only between builds made the same way.
 - Different scenes: the character moved, or time of day, weather or crowds
   differ. Compare `draws/frame`.
 - A different launch path. `darner.exe play` applies its own default settings
