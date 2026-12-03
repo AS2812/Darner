@@ -504,7 +504,7 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
 /// `DARNER_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
+/// of them when it is unset, `0` none. On other hosts only [`rdna::NEUTRAL`]'s.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
 /// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
@@ -536,6 +536,12 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// The bits that hold on every host, not only RDNA: [`LEGACY`]'s product
+    /// is 0 exactly where one factor is 0 (`min(|a|, |b|) == 0`, and a host's
+    /// minimum of a number and no number is the number), as D3D9 asks. On an
+    /// RTX 2080 Ti (house save, Series S 2560x1440 DLSS Performance, hardware
+    /// ray tracing) it took 2.9 ms off the card's frame (51.6 -> 48.9 ms).
+    pub const NEUTRAL: u32 = LEGACY;
 }
 
 /// Loop limits of single programs (`DARNER_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any

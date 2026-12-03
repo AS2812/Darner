@@ -1092,13 +1092,16 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The bits of [`super::rdna`] that count on this host.
+/// The bits of [`super::rdna`] that count on this host: all of
+/// [`super::rdna_float`]'s on RDNA, its host-neutral ones
+/// ([`super::rdna::NEUTRAL`]) on every other.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    let bits = super::rdna_float();
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { bits } else { bits & super::rdna::NEUTRAL }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
