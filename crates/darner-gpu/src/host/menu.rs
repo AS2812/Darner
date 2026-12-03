@@ -557,7 +557,7 @@ const ITEMS: &[Item] = &[
     Item { var: S_RES, label: "menu.setting.resolution", values: &[("720", "menu.option.series_s_resolution.720"), ("626", "1113X626"), ("540", "960X540"), ("360", "menu.option.series_s_resolution.360")], live: false },
     Item { var: "DARNER_MENU_CONSOLE", label: "menu.setting.console", values: &[("series-x", "menu.option.console.series_x"), ("series-s", "menu.option.console.series_s")], live: false },
     // The shape of the Series X 1440p picture, under the console it is for.
-    Item { var: ASPECT, label: "menu.setting.aspect_ratio", values: &[("", "16:9"), ("16:10", "16:10 (2304X1440)"), ("21:9", "21:9 (3440X1440)"), ("4:3", "4:3 (1920X1440)")], live: false },
+    Item { var: ASPECT, label: "menu.setting.aspect_ratio", values: &[("", "16:9"), ("16:10", "16:10 (2304X1440)"), ("21:9", "21:9 (3440X1440)"), ("32:9", "32:9 (5120X1440)"), ("4:3", "4:3 (1920X1440)")], live: false },
     // Series S's picture above 1920x1080 (DARNER_NATIVE_1440P, DARNER_NATIVE_SIZE): needs DLSS.
     Item { var: S_OUT, label: "menu.setting.output_size", values: &[("", "menu.option.output_size.default"), ("1440", "2560X1440"), ("4k", "3840X2160")], live: false },
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).

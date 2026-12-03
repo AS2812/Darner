@@ -120,13 +120,14 @@ fn held_to_1440((w, h): (u32, u32)) -> Option<(u32, u32)> {
 /// The output size for a `DARNER_ASPECT` value: the shape at 1440 lines,
 /// whatever the monitor's shape (a picture of another shape than the monitor
 /// is shown at its own shape, with black bars). 21:9 is 3440x1440, the size
-/// of nearly every 21:9 monitor (43:18). Empty or unknown values: `None`, so
+/// of nearly every 21:9 monitor (43:18); 32:9 is 5120x1440. Empty or unknown values: `None`, so
 /// [`size`] goes on as before.
 fn for_aspect(value: &str) -> Option<(u32, u32)> {
     match value.trim() {
         "16:9" => Some(DEFAULT),
         "16:10" => Some((2304, 1440)),
         "21:9" => Some((3440, 1440)),
+        "32:9" => Some((5120, 1440)),
         "4:3" => Some((1920, 1440)),
         _ => None,
     }
@@ -481,13 +482,13 @@ mod tests {
     /// output needs, for both scene sizes; without it, nothing is checked.
     #[test]
     fn each_aspect_is_its_shape_at_1440_lines() {
-        for (value, size) in [("16:9", (2560, 1440)), ("16:10", (2304, 1440)), ("21:9", (3440, 1440)), ("4:3", (1920, 1440))] {
+        for (value, size) in [("16:9", (2560, 1440)), ("16:10", (2304, 1440)), ("21:9", (3440, 1440)), ("32:9", (5120, 1440)), ("4:3", (1920, 1440))] {
             assert_eq!(for_aspect(value), Some(size));
             assert!(usable(size), "{value}");
             assert_eq!(size.1, 1440);
         }
         assert_eq!(for_aspect(" 21:9 "), Some((3440, 1440)));
-        for value in ["", "auto", "32:9", "16x9"] {
+        for value in ["", "auto", "48:9", "16x9"] {
             assert_eq!(for_aspect(value), None, "{value}");
         }
     }
