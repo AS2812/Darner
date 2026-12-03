@@ -62,7 +62,7 @@ The file has about 100 columns, documented at the top of
 (cut a window by it), `frame_ms`, `prep_ms` (the layer's preparing) against
 the `card_*` columns such as `card_idle_ms` (the card's side), and for texture
 lag `tex_due_layer_late` and `tex_oldest_due_frames`. The diagnostics build's
-`scriptsench.ps1` runs the game unattended and prints a table (average fps,
+`scripts\bench.ps1` runs the game unattended and prints a table (average fps,
 p99, 1 % low), plus pauses and hitches per minute; it needs that build.
 
 Ignore a pair of runs whose `draws/frame` differ by more than about 10 %: the
