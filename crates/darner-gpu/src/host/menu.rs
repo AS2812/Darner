@@ -972,8 +972,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.sharpen_amount.help.3",
         ],
         MIP_BIAS => [
-            "ADDS TO THE GAME TEXTURE LOD BIAS. MINUS = SHARPER, MAY",
-            "SHIMMER. AUTO: NVIDIA ADVICE FOR DLSS; SOFT: 1 STEP LESS.",
+            "ADDS TO THE GAME LOD BIAS. MINUS = SHARPER, MAY SHIMMER,",
+            "SHARPER COSTS FPS (AUTO MOST). SOFT: 1 LESS.",
             "NEW SAMPLERS FOLLOW AT ONCE; FULL EFFECT AT NEXT START.",
         ],
         SHARPENER => [
