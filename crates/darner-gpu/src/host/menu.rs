@@ -92,6 +92,16 @@ const IMPORT: usize = 4;
 /// change can be undone. An action the player picks, so no switch turns it on; auto-detect
 /// never runs by itself in the game.
 const AUTO: usize = 5;
+/// The action that zips the logs for a bug report (`crate::log_zip`), and what is said of it
+/// while it is picked.
+const LOGS: usize = 6;
+const ABOUT_LOGS: [&str; 3] = [
+    "ZIPS THE NEWEST PLAY LOG AND CRASH LOGS AND SHOWS THE ZIP",
+    "IN FILE EXPLORER: ATTACH THAT ZIP TO YOUR ISSUE REPORT.",
+    "NO SAVES, SETTINGS OR GAME FILES GO IN IT.",
+];
+/// The note while the logs are zipped (on a thread of its own: a large log takes a moment).
+const ZIPPING_LOGS: &str = "ZIPPING THE LOGS: FILE EXPLORER OPENS WITH THE ZIP";
 const AUTO_TITLE: &str = "AUTO-DETECT";
 const AUTO_HELP: &str = "UP/DOWN PICK  ENTER SELECTS";
 /// With a pad driving F1 (as IMPORT SAVE's list does).
@@ -1012,13 +1022,14 @@ const ABOUT_SAVE_QUIT: [&str; 3] = [
     "",
 ];
 /// The lines after the settings; the three that save are the last.
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "menu.action.preload_shaders",
     "menu.action.clear_shader_cache",
     "menu.action.reset",
     "menu.action.export_save",
     "menu.action.import_save",
     "AUTO-DETECT: RUN AGAIN",
+    "ZIP LOGS FOR A BUG REPORT",
     "menu.action.close",
     "menu.action.save_and_quit",
     "menu.action.save_and_restart",
@@ -1026,10 +1037,10 @@ const ACTIONS: [&str; 10] = [
 ];
 /// The line that closes the menu, and the lines that save: and close the game, and start it
 /// again, and no more.
-const CLOSE: usize = 6;
-const SAVE_QUIT: usize = 7;
-const SAVE_RESTART: usize = 8;
-const SAVE_NEXT: usize = 9;
+const CLOSE: usize = 7;
+const SAVE_QUIT: usize = 8;
+const SAVE_RESTART: usize = 9;
+const SAVE_NEXT: usize = 10;
 
 /// What "AUTO-DETECT: RUN AGAIN" did, shown in place of the settings: UNDO, one line per change
 /// (old -> new, and whether the old value was the player's or auto-detect's), the one-line
@@ -1871,7 +1882,7 @@ fn value_colour(var: &str, shown: &str) -> Rgb {
 fn action_colour(action: usize, picked: bool) -> Rgb {
     match action {
         SAVE_RESTART | SAVE_QUIT => theme::PINK,
-        SAVE_NEXT | EXPORT | IMPORT | AUTO => theme::CYAN,
+        SAVE_NEXT | EXPORT | IMPORT | AUTO | LOGS => theme::CYAN,
         CLEAR | RESET => theme::AMBER,
         _ if picked => theme::TEXT,
         _ => theme::LABEL,
@@ -2670,6 +2681,8 @@ impl Menu {
             (ABOUT_EXPORT, theme::CYAN)
         } else if self.at == ITEMS.len() + IMPORT {
             (ABOUT_IMPORT, theme::CYAN)
+        } else if self.at == ITEMS.len() + LOGS {
+            (ABOUT_LOGS, theme::CYAN)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             (ABOUT_MFG, theme::AMBER)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
@@ -3090,6 +3103,32 @@ impl Menu {
         self.import_at = picked.and_then(|p| self.imports.iter().position(|n| *n == p)).unwrap_or(0);
     }
 
+    /// Zips the logs for a bug report into `reports` in the home folder and shows the zip in
+    /// File Explorer, on a thread of its own: level-9 deflate of a long play log takes a while,
+    /// and the game keeps drawing meanwhile. The outcome goes to the log.
+    fn zip_logs(&mut self) {
+        let Some(home) = crate::log_zip::home() else {
+            self.note = "NO HOME FOLDER FOR THE LOGS IN THIS START".to_owned();
+            return;
+        };
+        let titles: Vec<_> = crate::save_share::data().into_iter().collect();
+        let current = crate::log_zip::current_log();
+        let zipping = std::thread::Builder::new().name("darner-log-zip".to_owned()).spawn(move || {
+            match crate::log_zip::make(&home, &titles, current.as_deref()) {
+                Ok((zip, names)) => {
+                    tracing::info!(zip = %zip.display(), files = ?names, "settings menu: logs zipped for a report");
+                    crate::log_zip::show(&zip);
+                }
+                Err(e) => tracing::warn!(error = %e, home = %home.display(), "settings menu: logs not zipped"),
+            }
+        });
+        self.note = match zipping {
+            Ok(_) => ZIPPING_LOGS,
+            Err(_) => "THE LOGS COULD NOT BE ZIPPED",
+        }
+        .to_owned();
+    }
+
     /// Writes the game's save into a new zip in `Saves`.
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
@@ -3416,6 +3455,7 @@ impl Menu {
             RESET => self.reset(),
             AUTO => self.run_auto(),
             EXPORT => self.export_save(),
+            LOGS => self.zip_logs(),
             IMPORT => {
                 self.read_imports();
                 self.import_at = 0;
@@ -4688,6 +4728,8 @@ mod tests {
                     assert_eq!(about, ABOUT_EXPORT.map(tr));
                 } else if at == ITEMS.len() + IMPORT {
                     assert_eq!(about, ABOUT_IMPORT.map(tr));
+                } else if at == ITEMS.len() + LOGS {
+                    assert_eq!(about, ABOUT_LOGS.map(tr));
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG.map(tr));
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
@@ -4723,8 +4765,9 @@ mod tests {
         assert_eq!(tr(ACTIONS[RESET]), "RESET ALL TO PLAY DEFAULTS");
         assert_eq!(tr(ACTIONS[EXPORT]), "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
         assert_eq!(tr(ACTIONS[IMPORT]), "IMPORT SAVE (PICK FROM SAVES)");
+        assert_eq!(tr(ACTIONS[LOGS]), "ZIP LOGS FOR A BUG REPORT");
         let pick = [PICK_TITLE, PICK_HINT, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
-        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&pick).chain(&[CONFIRM_CLEAR]).map(|line| menu_text(line)) {
+        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&ABOUT_LOGS).chain(&pick).chain(&[CONFIRM_CLEAR, ZIPPING_LOGS]).map(|line| menu_text(line)) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(drawable(line), "{line}");
         }

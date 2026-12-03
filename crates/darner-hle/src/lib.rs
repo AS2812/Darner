@@ -66,6 +66,8 @@ pub use darner_gpu::rig;
 #[cfg(windows)]
 pub use darner_gpu::settings;
 pub use darner_gpu::save_share;
+/// The logs for a report in one zip (`darner zip-logs`).
+pub use darner_gpu::log_zip;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use darner_gpu::start_notice;
