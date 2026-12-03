@@ -152,6 +152,52 @@ mod tests {
         with(ALL, || assert!(on(Rewrite::MinMaxNonzero)));
     }
 
+    /// The host's legacy product `min(|a|, |b|) == 0 ? 0 : a * b` (DXIL `FMin` returns the
+    /// other operand when one is NaN, as `f32::min` does) is the console's: `+0` where a
+    /// factor is ±0 (the other an infinity or NaN too), the IEEE product elsewhere.
+    #[test]
+    fn legacy_min_form_is_the_legacy_product() {
+        let host = |a: f32, b: f32| if a.abs().min(b.abs()) == 0.0 { 0.0 } else { a * b };
+        let want = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+        let denormal = f32::from_bits(1);
+        let big_denormal = f32::from_bits(0x007F_FFFF);
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -3.25,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            denormal,
+            -denormal,
+            big_denormal,
+            -big_denormal,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            -f32::MAX,
+            1.0e-30,
+            -1.0e-30,
+        ];
+        for a in values {
+            for b in values {
+                let (h, w) = (host(a, b), want(a, b));
+                assert!(
+                    h.to_bits() == w.to_bits() || h.is_nan() && w.is_nan(),
+                    "a {:#010x} b {:#010x}: {h} vs {w}",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+                if a == 0.0 || b == 0.0 {
+                    assert_eq!(h.to_bits(), 0, "a zero factor gives +0");
+                }
+            }
+        }
+    }
+
     #[test]
     fn legacy_forms_only_where_exact() {
         use LegacyForm::*;
