@@ -922,8 +922,8 @@ Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -Foregroun
     $line
 }
 $code = $LASTEXITCODE
-# A restart from the F1 menu (or the first start's warm-up) is a new darner.exe: wait for it as well.
-while (@(Get-Process darner -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
+# Wait for this launch's F1 and warm-up restarts without attaching to older runs.
+while (@(Get-Process darner -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner -and $_.StartTime -ge $began } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
 # The watcher runs in a runspace of its own; an error there would otherwise go unseen.
