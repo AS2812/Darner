@@ -1068,6 +1068,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_DLSS_PRESET",
         "DARNER_MOVIE_GATE",
         "DARNER_SKIP_BINK",
+        "DARNER_SKIP_START",
         "DARNER_MFG_UNLOCKER",
         "DARNER_FORCE_MFG_RTX40",
         "DARNER_TEXTURE_QUALITY",
