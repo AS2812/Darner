@@ -26,9 +26,9 @@
 //! anti-aliased text in the theme's colours on a dark box, scaled by the
 //! picture's height (95% to 275%; `DARNER_UI_PCT`, 50 or more, sets the scale
 //! itself), copied onto the swap chain's buffer in the middle of the picture.
-//! The mouse works it too: the row under it is picked, a left click changes or
-//! runs it, a right click goes back, the wheel moves through the rows. An arrow
-//! key held down repeats.
+//! The mouse works it too: the row under it is picked, and a left click changes or runs a
+//! target only when released over the same target where it began. A right click goes back;
+//! the wheel moves through the rows. An arrow key held down repeats.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -1535,9 +1535,18 @@ const VK_E: u16 = 0x45;
 enum MenuKey {
     Keyboard(u16),
     Pad(u16),
+    // Keep the sampled position on both edges so a short click is tested where it began and ended.
+    Mouse {
+        vk: u16,
+        down: bool,
+        position: Option<(i32, i32, i32, i32)>,
+    },
 }
 
 static MENU_KEYS: Mutex<Vec<MenuKey>> = Mutex::new(Vec::new());
+
+// The target under the left button, retained until release so dragging off cancels the click.
+static MOUSE_LEFT_PRESS: Mutex<Option<BoxHit>> = Mutex::new(None);
 
 // A toggle stays pending until the frame has applied it or focus loss cancels it.
 // The input sampler can run many times before a single presented frame.
@@ -1630,40 +1639,89 @@ fn key_press(held: &mut Option<(Instant, u32)>, down: bool, now: Instant, repeat
     }
 }
 
-/// Keys and mouse buttons pressed, gathered on a thread of their own every 10 ms: a frame
-/// lasts 50 ms and more, and a short press or click would fall between two frames. An arrow
-/// held while the menu is open repeats ([`key_press`]).
+/// Cursor client coordinates and client-area size, sampled at a mouse-button transition.
+fn mouse_client_position() -> Option<(i32, i32, i32, i32)> {
+    // SAFETY: plain foreground-window and cursor queries.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+
+        let mut process = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut process));
+        if process != std::process::id() {
+            return None;
+        }
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return None;
+        }
+
+        let mut rect = RECT::default();
+        if GetClientRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+
+        Some((pt.x, pt.y, rect.right - rect.left, rect.bottom - rect.top))
+    }
+}
+
+/// Samples input every 10 ms so short presses are not lost between presented frames.
+/// Mouse transitions retain their positions; held arrows repeat while the menu is open.
 fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
-        let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 11] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_Q, VK_E];
-            let ours = focused();
-            let now = Instant::now();
-            // A key held as the watch begins is not a press.
-            let mut held: [Option<(Instant, u32)>; WATCHED.len()] = [None; WATCHED.len()];
-            for (i, &vk) in WATCHED.iter().enumerate() {
-                // SAFETY: a plain query.
-                if ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
-                    held[i] = Some((now, u32::MAX));
-                }
-            }
-            loop {
-                std::thread::sleep(Duration::from_millis(10));
-                let ours = focused();
-                let open = Menu::open();
+        let _ = std::thread::Builder::new()
+            .name("settings menu keys".into())
+            .spawn(|| {
+                const WATCHED: [u16; 11] = [
+                    VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON,
+                    VK_RBUTTON, VK_Q, VK_E,
+                ];
+
                 let now = Instant::now();
+                let mut held: [Option<(Instant, u32)>; WATCHED.len()] = [None; WATCHED.len()];
+
+                // A key or mouse button already held when the watcher starts is not a press.
+                let ours = focused();
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
-                    let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-                    let is_mouse = vk == VK_LBUTTON || vk == VK_RBUTTON;
-                    let repeats = open && matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT);
-                    if key_press(&mut held[i], down, now, repeats) && (!is_mouse || open) {
-                        MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
+                    if ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                        held[i] = Some((now, u32::MAX));
                     }
                 }
-            }
-        });
+
+                loop {
+                    std::thread::sleep(Duration::from_millis(10));
+
+                    let ours = focused();
+                    let open = Menu::open();
+                    let now = Instant::now();
+
+                    for (i, &vk) in WATCHED.iter().enumerate() {
+                        // SAFETY: a plain query.
+                        let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+                        let is_mouse = vk == VK_LBUTTON || vk == VK_RBUTTON;
+                        let repeats = open && matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT);
+                        let was_down = held[i].is_some();
+                        let pressed = key_press(&mut held[i], down, now, repeats);
+
+                        if is_mouse {
+                            if was_down != down && open {
+                                MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Mouse {
+                                    vk,
+                                    down,
+                                    position: mouse_client_position(),
+                                });
+                            }
+                        } else if pressed {
+                            MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
+                        }
+                    }
+                }
+            });
     });
 }
 
@@ -1777,13 +1835,15 @@ pub(super) fn cursor_on((width, height): (u32, u32)) -> Option<(u32, u32)> {
     }
 }
 
-/// What is under the mouse: a row (a setting, a button, a line of a list) and which way a
-/// click on it steps a setting, or a tab and the page it turns to.
+/// What is under the mouse: a row and its step, or a tab's destination and exact hit rectangle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BoxHit {
     row: usize,
     step: isize,
+    /// Destination page for a tab or Q/E hit.
     tab: Option<usize>,
+    /// Index in `Hits::tabs`, distinguishing a tab from Q/E even when they share a destination.
+    tab_hit: Option<usize>,
 }
 
 /// Where the parts of a drawn box are, in pixels from its upper left corner.
@@ -1792,7 +1852,7 @@ struct Hits {
     /// A row of the view (its index in [`View::rows`]), its rectangle, and the stretch of
     /// it (left and right) that steps a setting back.
     rows: Vec<(usize, [u32; 4], Option<(u32, u32)>)>,
-    /// A tab (or the Q and E boxes): the page it turns to, and its rectangle.
+    /// A tab or Q/E box: the page it turns to, and the control's rectangle.
     tabs: Vec<(usize, [u32; 4])>,
 }
 
@@ -1812,13 +1872,20 @@ fn hit_test_menu_box((bx, by): (u32, u32), (width, height): (u32, u32), layout: 
         return None;
     }
     let at = (bx - box_x, by - box_y);
-    if let Some((tab, _)) = hits.tabs.iter().find(|(_, r)| inside(*r, at)) {
+    // Keep the destination and rectangle index: Q/E can lead to the same page as a tab.
+    if let Some(tab_hit) = hits.tabs.iter().position(|(_, r)| inside(*r, at)) {
+        let (tab, _) = &hits.tabs[tab_hit];
         let row = ITEMS.iter().position(|i| i.var == PAGE)?;
-        return Some(BoxHit { row, step: 0, tab: Some(*tab) });
+        return Some(BoxHit {
+            row,
+            step: 0,
+            tab: Some(*tab),
+            tab_hit: Some(tab_hit),
+        });
     }
     let (index, _, back) = hits.rows.iter().find(|(_, r, _)| inside(*r, at))?;
     let step = if back.is_some_and(|(l, r)| at.0 >= l && at.0 < r) { -1 } else { 1 };
-    Some(BoxHit { row: *visible_rows.get(*index)?, step, tab: None })
+    Some(BoxHit { row: *visible_rows.get(*index)?, step, tab: None, tab_hit: None })
 }
 
 /// An action's name on its button: without what it says in brackets (the panel beside the
@@ -3386,6 +3453,7 @@ impl Menu {
     fn close_menu(&mut self) {
         crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
         crate::SETTINGS_MENU_WHEEL.store(0, Ordering::Relaxed);
+        *MOUSE_LEFT_PRESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.note.clear();
         self.picking = false;
         self.binds = None;
@@ -3394,6 +3462,22 @@ impl Menu {
         // UNDO lasts until F1 closes.
         self.auto.done = None;
         self.changed = true;
+    }
+
+    /// Bounds of the control currently held, using its hit identity rather than its destination.
+    fn pressed_rect(&self, hits: &Hits) -> Option<[u32; 4]> {
+        let hit = (*MOUSE_LEFT_PRESS.lock().unwrap_or_else(|e| e.into_inner()))?;
+        if let Some(tab_hit) = hit.tab_hit {
+            return hits.tabs.get(tab_hit).map(|(_, rect)| *rect);
+        }
+        let (_, visible) = self.visible_layout();
+        let row = visible.iter().position(|&row| row == hit.row)?;
+        hits.rows.iter().find(|(index, _, _)| *index == row).map(|(_, rect, _)| *rect)
+    }
+
+    fn mouse_backbuffer_pos(&self, position: Option<(i32, i32, i32, i32)>) -> Option<(u32, u32)> {
+        let (cx, cy, client_w, client_h) = position?;
+        client_to_backbuffer(cx, cy, client_w, client_h, self.backbuffer.0, self.backbuffer.1)
     }
 
     /// Queries the foreground window cursor and maps it to swap-chain coordinates `(bx, by)`.
@@ -3648,6 +3732,48 @@ impl Menu {
         let mut pending_hit = if was_open { self.handle_hover(cursor) } else { None };
         for event in pressed {
             let vk = match event {
+                MenuKey::Mouse { vk, down, position } => {
+                    let open = Self::open();
+
+                    if vk == VK_LBUTTON {
+                        if down {
+                            // Remember the press target so releasing on a different target cancels.
+                            let hit = if open {
+                                self.mouse_backbuffer_pos(position).and_then(|pos| self.hit_test(pos))
+                            } else {
+                                None
+                            };
+                            *MOUSE_LEFT_PRESS.lock().unwrap_or_else(|e| e.into_inner()) = hit;
+                            if hit.is_some() {
+                                self.changed = true;
+                            }
+                        } else {
+                            let pressed_hit = MOUSE_LEFT_PRESS
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+
+                            let released_hit = if open {
+                                self.mouse_backbuffer_pos(position).and_then(|pos| self.hit_test(pos))
+                            } else {
+                                None
+                            };
+
+                            if pressed_hit.is_some() {
+                                self.changed = true;
+                            }
+
+                            if pressed_hit.is_some() && pressed_hit == released_hit {
+                                self.handle_left_click(released_hit);
+                            }
+                        }
+                    } else if vk == VK_RBUTTON && !down && open && self.mouse_backbuffer_pos(position).is_some() {
+                        self.handle_right_click();
+                    }
+
+                    pending_hit = cursor.and_then(|pos| self.hit_test(pos));
+                    continue;
+                }
                 MenuKey::Keyboard(vk) => vk,
                 MenuKey::Pad(vk) if focused() && generation == PAD_GENERATION.load(Ordering::Acquire) => vk,
                 MenuKey::Pad(_) => continue,
@@ -3704,16 +3830,7 @@ impl Menu {
             if !open {
                 continue;
             }
-            if vk == VK_LBUTTON {
-                self.handle_left_click(pending_hit);
-                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
-                continue;
-            }
-            if vk == VK_RBUTTON {
-                self.handle_right_click();
-                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
-                continue;
-            }
+
             // Only an Enter right after the first one starts a preload, a clearing or an import
             // (any other key clears the note, so the line picked is the one the note is about).
             let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
@@ -3908,7 +4025,17 @@ impl Menu {
                 Some((tenths, per)) => render_pill(&format_fps_line(tenths, per), &layout),
                 None => {
                     let view = self.view();
-                    render_hits(&view, &layout).map(|(canvas, hits)| {
+                    render_hits(&view, &layout).map(|(mut canvas, hits)| {
+                        if let Some([x0, y0, x1, y1]) = self.pressed_rect(&hits) {
+                            // Tint the held control with the menu background while keeping its colour visible.
+                            canvas.shade(
+                                (x0 as f32, y0 as f32, x1 as f32, y1 as f32),
+                                theme::BG,
+                                theme::BG,
+                                0.25,
+                                0.25,
+                            );
+                        }
                         *self.hits.borrow_mut() = Some((layout.pct, view, hits));
                         (canvas, (layout.width, layout.height))
                     })
@@ -5418,7 +5545,7 @@ mod tests {
 
     /// The hit a click on `row` makes, stepping it `step`.
     fn hit(row: usize, step: isize) -> Option<BoxHit> {
-        Some(BoxHit { row, step, tab: None })
+        Some(BoxHit { row, step, tab: None, tab_hit: None })
     }
 
     fn with_temp_settings_file<F: FnOnce(&std::path::Path)>(f: F) {
@@ -5491,9 +5618,17 @@ mod tests {
         assert_eq!(hits.tabs.len(), TABS.len() + 2);
         let tabs: Vec<usize> = hits.tabs.iter().map(|(t, _)| *t).collect();
         assert_eq!(&tabs[..2], &[TABS.len() - 1, 1]);
-        for (tab, r) in &hits.tabs {
+        for (tab_hit, (tab, r)) in hits.tabs.iter().enumerate() {
             let at = (box_x + (r[0] + r[2]) / 2, box_y + (r[1] + r[3]) / 2);
-            assert_eq!(menu.hit_test(at), Some(BoxHit { row: page, step: 0, tab: Some(*tab) }));
+            assert_eq!(
+                menu.hit_test(at),
+                Some(BoxHit {
+                    row: page,
+                    step: 0,
+                    tab: Some(*tab),
+                    tab_hit: Some(tab_hit),
+                })
+            );
         }
 
         // On a page longer than the list, with a button picked, the list shows its end.
@@ -5580,7 +5715,7 @@ mod tests {
     fn a_click_on_a_tab_or_q_and_e_turns_the_page() {
         let mut menu = blank_menu();
         let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
-        menu.handle_left_click(Some(BoxHit { row: page, step: 0, tab: Some(6) }));
+        menu.handle_left_click(Some(BoxHit { row: page, step: 0, tab: Some(6), tab_hit: None }));
         assert_eq!((menu.values[page].as_str(), menu.at), ("controls", page));
         menu.turn_page(1);
         assert_eq!(menu.values[page], "tools");
