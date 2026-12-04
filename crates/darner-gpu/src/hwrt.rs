@@ -2005,6 +2005,11 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// Set when the list that records a build into it is submitted ([`HostList::at_submit`]);
+    /// until then no refit reads it as its source ([`refit_sources_built`]). An `Arc` of its
+    /// own, so that the submit hook does not count as a holder of the entry
+    /// (`Arc::strong_count` decides reuse).
+    built: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2025,6 +2030,43 @@ impl Drop for HostAs {
             retire(refs);
         }
     }
+}
+
+/// Whether a refit reads only a source whose build has been submitted
+/// (`DARNER_HW_RT_REFIT_BUILT`, on unless `0`; `0`: any source in the map, as before).
+///
+/// An entry is in the map from when its build is recorded, but lists are recorded on several
+/// threads and submitted in the title's order, so a refit could name a source whose build was in
+/// a list submitted after the refit's, or in one never submitted. The refit then read whatever
+/// the source's memory held: zeros in a new committed buffer, or in reused units of a shared
+/// heap the tree of the BLAS placed there before. Such a request is built anew instead, as
+/// one that matches no source. (Dozens a minute on an RX 7900 XTX in play. On their own they were
+/// not the cause of the "device hung" seen there with hardware RT.)
+fn refit_sources_built() -> bool {
+    let on = crate::toggled!("DARNER_HW_RT_REFIT_BUILT");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "hwrt: refits only from sources already sent (DARNER_HW_RT_REFIT_BUILT)")
+    });
+    on
+}
+
+/// Whether a refit may read `src` ([`refit_sources_built`]). Counts the refits built anew
+/// instead, and logs the first eight and then every power of two.
+fn source_built(src: &HostAs) -> bool {
+    if !refit_sources_built() || src.built.load(Ordering::Acquire) {
+        return true;
+    }
+    static UNBUILT: AtomicU64 = AtomicU64::new(0);
+    let n = UNBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            refits = n,
+            source = format_args!("{:#x}", src.gpu_va),
+            "hwrt: a refit's source not built yet (its build not sent): built anew instead (DARNER_HW_RT_REFIT_BUILT)"
+        );
+    }
+    false
 }
 
 struct ScratchPool {
@@ -3153,6 +3195,8 @@ impl HwRtManager {
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
+            // Built above, and waited for.
+            built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }))
     }
 
@@ -3452,6 +3496,7 @@ impl HwRtManager {
             num_descs,
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3743,6 +3788,13 @@ impl HwRtManager {
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
+        let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
+            wave.iter().map(|r| r.dest_as.built.clone()).collect();
+        list.at_submit(move || {
+            for b in &built {
+                b.store(true, Ordering::Release);
+            }
+        });
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
@@ -3903,6 +3955,7 @@ impl HwRtManager {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
                         && src_entry.kind == AsKind::Blas
+                        && source_built(src_entry)
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
