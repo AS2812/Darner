@@ -3910,7 +3910,8 @@ mod host {
                 super::GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
             }
             let map_active = crate::mousehook::is_map_active();
-            let in_menu = crate::mousehook::is_menu_or_paused();
+            let menu_cause = crate::mousehook::menu_or_paused_cause();
+            let in_menu = menu_cause.is_some();
             let want = super::should_capture_mouse(
                 super::native_mouse_enabled(),
                 super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
@@ -3923,6 +3924,7 @@ mod host {
                     want,
                     window_focused = focused.is_some(),
                     in_menu,
+                    menu_cause = menu_cause.unwrap_or("none"),
                     map_active,
                     user_wants = super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
                     "native mouse capture changes"
