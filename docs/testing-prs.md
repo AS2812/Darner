@@ -1,0 +1,79 @@
+# Testing a pull request
+
+Testing someone else's pull request is often the most useful thing you can do
+(see [CONTRIBUTING.md](../CONTRIBUTING.md)). This page is for players who have
+never built Darner: everything is copy and paste.
+
+You test one **verified commit**: the commit of the pull request that was
+checked before it was handed out for testing. Building that exact commit means
+everyone tests the same code, and commits added to the pull request later are
+not run until they have been checked too.
+
+What you need from the person who asks for tests:
+
+- the pull request number, written `<N>` below;
+- the verified commit, the full 40-character hash, written `<COMMIT>` below;
+- the switch that turns the change on, written `<SWITCH>` below (for example
+  `DARNER_DS_TRIGGERS=1`), and what to look at.
+
+## 1. First time only: install the tools
+
+Open PowerShell, paste these three lines and wait for each one to finish:
+
+```powershell
+winget install --id Git.Git -e --accept-source-agreements --accept-package-agreements
+winget install --id Rustlang.Rustup -e --accept-source-agreements --accept-package-agreements
+winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+The last line adds "Desktop development with C++" to the Build Tools; without
+it the build fails. Then **close PowerShell and open a new window**, or `git`
+and `cargo` are not found. The Rust version Darner needs is pinned in
+`rust-toolchain.toml` and downloads by itself on the first build.
+
+## 2. Get the pull request
+
+In the new window, go to a folder with a few GB free and paste, with the
+number and the hash filled in:
+
+```powershell
+git clone https://git.gtahub.st/TrustNo1/Darner darner-pr<N>
+cd darner-pr<N>
+git fetch origin refs/pull/<N>/head
+git checkout <COMMIT>
+.\Get-NVIDIA-DLSS.cmd
+```
+
+If `git checkout` says **"reference is not a tree"**, the pull request was
+changed after the commit was verified. Stop there and wait for a new verified
+commit.
+
+## 3. Build and play
+
+Put the path to **your own** `game_scarlett_master.exe` in this line:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More '<SWITCH>'
+```
+
+On an AMD or Intel card, leave out `.\Get-NVIDIA-DLSS.cmd` in step 2 and add
+`-Dlss off` to this line: DLSS needs an NVIDIA card, and without its files the
+script says so and plays without it.
+
+The first start builds Darner, which takes a few minutes; later starts are
+quick. To compare, run the same line **without** `-More '<SWITCH>'`, so the
+change is off. Several switches go in one quoted string, separated by commas:
+`-More 'DARNER_A=1,DARNER_B=1'`.
+
+## 4. Report
+
+Post in the pull request, or where the test was asked for:
+
+- what you noticed with the change on and with it off;
+- your graphics card, Windows version, and anything the test asked about;
+- if something went wrong, the log, attached as a file, not pasted. The
+  script prints its path when it starts (`Log: ...`); it is the newest
+  `darner-nvidia-*.log` in `%LOCALAPPDATA%\darner\logs\`.
+
+When you are done, you can delete the `darner-pr<N>` folder. Your own Darner
+folder and settings are not changed by this.
