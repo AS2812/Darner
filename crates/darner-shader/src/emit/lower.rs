@@ -4688,10 +4688,17 @@ impl<'a> Lower<'a> {
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
+            // `DARNER_LEGACY_MIN` (off): test `min(|a|, |b|) == 0` for every pair, also
+            // where one factor is known finite (testing that one alone would do):
+            // Mesa's NIR folds only `min(|a|, |b|) == 0 ? 0 : a * b` into one
+            // `v_mul_dx9_zero_f32`; the test of the finite factor stayed a compare and
+            // a select after the multiply. The zero is +0 either way
+            // (`emit::cost::tests::legacy_min_form_is_the_legacy_product`). Off: the
+            // test of the finite factor alone, or the min form where neither is known.
+            let asked = match super::cost::legacy_zero_test(fa, fb, super::cost::on(super::cost::Rewrite::LegacyMin)) {
+                super::cost::ZeroTest::A => a,
+                super::cost::ZeroTest::B => b,
+                super::cost::ZeroTest::Min => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
                 }

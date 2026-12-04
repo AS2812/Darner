@@ -6082,7 +6082,7 @@ impl CopyBatch {
         let Some(host) = host() else { return };
         // SAFETY: all dst/src handles are valid slots of our shader-visible and
         // thread-local CPU descriptor heaps; `None` range sizes mean 1 per handle.
-        unsafe {
+        crate::copystat::copied(n as u64, || unsafe {
             if n == 1 {
                 host.device.CopyDescriptorsSimple(
                     1,
@@ -6101,7 +6101,7 @@ impl CopyBatch {
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
             }
-        }
+        });
     }
 }
 
@@ -6356,7 +6356,7 @@ impl HostHeap {
         }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        crate::copystat::copied(1, || unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) });
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6481,10 +6481,10 @@ impl HostHeap {
             },
         };
         // SAFETY: a slot of our heap and a live buffer covering the range.
-        unsafe {
+        crate::copystat::create(|| unsafe {
             host.device
                 .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
-        };
+        });
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
@@ -6526,14 +6526,14 @@ impl HostHeap {
             },
         };
         // SAFETY: a slot of our heap and a live buffer covering the range.
-        unsafe {
+        crate::copystat::create(|| unsafe {
             host.device.CreateUnorderedAccessView(
                 buffer,
                 None::<&ID3D12Resource>,
                 Some(&desc),
                 self.at(index),
             )
-        };
+        });
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
@@ -6614,10 +6614,10 @@ impl HostHeap {
         // (`index >= self.count`) belong exclusively to this unsubmitted list so
         // creating in place cannot tear under a concurrent GPU reader.
         let main_dst = if direct { self.cpu(index) } else { self.at(index) };
-        unsafe {
+        crate::copystat::create(|| unsafe {
             host.device
                 .CreateConstantBufferView(Some(&desc), main_dst)
-        };
+        });
         if direct {
             #[cfg(feature = "diagnostics")]
             if let Some(written) = self.written.get(index as usize) {
@@ -6649,7 +6649,7 @@ impl HostHeap {
                 self.twin(index).expect("twin checked above")
             };
             // SAFETY: as above, and a slot of our heaps.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin_dst) };
+            crate::copystat::create(|| unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin_dst) });
             if direct {
                 #[cfg(feature = "diagnostics")]
                 if let Some(written) = self.written.get((self.raw + index) as usize) {
@@ -6685,10 +6685,10 @@ impl HostHeap {
         };
         // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
         // zero location makes a null constant buffer view).
-        unsafe {
+        crate::copystat::create(|| unsafe {
             host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
-        }
+        });
         self.put(index);
         self.twin_made(index, true);
         self.write_stride(index, 0);
@@ -6730,7 +6730,7 @@ impl HostHeap {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
         // SAFETY: a slot of our heap, and one of this thread's heap slots.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
+        crate::copystat::copied(1, || unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) });
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -7889,10 +7889,10 @@ fn buffer_srv_on(
     }
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
+    crate::copystat::create(|| unsafe {
         host.device
             .CreateShaderResourceView(resource, Some(&desc), at)
-    };
+    });
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -7904,11 +7904,11 @@ fn buffer_srv_on(
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
             };
             // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
+            let start = crate::copystat::create(|| unsafe {
                 host.device
                     .CreateShaderResourceView(resource, Some(&desc), twin);
                 resource.GetGPUVirtualAddress() + first * 4
-            };
+            });
             if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
@@ -8029,10 +8029,10 @@ fn buffer_uav(
     }
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
+    crate::copystat::create(|| unsafe {
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    });
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -8045,11 +8045,11 @@ fn buffer_uav(
                 Flags: D3D12_BUFFER_UAV_FLAG_RAW,
             };
             // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
+            let start = crate::copystat::create(|| unsafe {
                 host.device
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
+            });
             if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
@@ -8271,13 +8271,13 @@ fn constant_twinned(
         return false;
     };
     // SAFETY: slots of our heaps; the ranges lie in the live buffer.
-    unsafe {
+    crate::copystat::create(|| unsafe {
         host.device.CreateConstantBufferView(Some(&cbv), at);
         match raw {
             Some(raw) => host.device.CreateShaderResourceView(buffer, Some(&raw), twin),
             None => null_buffer_view(twin),
         }
-    }
+    });
     crate::port_cbv::twinned();
     true
 }
@@ -8334,12 +8334,12 @@ fn make_twinned(
                     SizeInBytes: constant_bytes(size),
                 };
                 // SAFETY: slots of our heap; the range lies in the twin.
-                unsafe {
+                crate::copystat::create(|| unsafe {
                     device.CreateConstantBufferView(Some(&desc), at);
                     if let Some(twin) = twin {
                         device.CreateConstantBufferView(Some(&desc), twin);
                     }
-                }
+                });
                 return Some(Some(buffer));
             }
             let shadow = crate::shadow::find(address, u64::from(size))?;
@@ -8363,12 +8363,12 @@ fn make_twinned(
                 SizeInBytes: constant_bytes(size),
             };
             // SAFETY: slots of our heap; the range lies in the host copy.
-            unsafe {
+            crate::copystat::create(|| unsafe {
                 device.CreateConstantBufferView(Some(&desc), at);
                 if let Some(twin) = twin {
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
-            }
+            });
             Some(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
@@ -8454,13 +8454,13 @@ fn make_twinned(
                     from_base(desc, copy.base, levels);
                 }
                 // SAFETY: a live texture and a slot of our heap.
-                unsafe {
+                crate::copystat::create(|| unsafe {
                     device.CreateShaderResourceView(
                         texture,
                         desc.as_ref().map(std::ptr::from_ref),
                         at,
                     )
-                };
+                });
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -8515,14 +8515,14 @@ fn make_twinned(
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
-            unsafe {
+            crate::copystat::create(|| unsafe {
                 device.CreateUnorderedAccessView(
                     texture,
                     None::<&ID3D12Resource>,
                     desc.as_ref().map(std::ptr::from_ref),
                     at,
                 )
-            };
+            });
             Some(Some(texture.clone()))
         }
         View::Sampler(words) => {
@@ -8533,13 +8533,13 @@ fn make_twinned(
                     .read_unaligned()
             };
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            crate::copystat::create(|| unsafe { device.CreateSampler(&desc, at) });
             Some(None)
         }
         View::ConsoleSampler(words) => {
             let desc = crate::mip_bias::adjust(crate::sampler::console(words, crate::sampler::aniso_point_mip(device)));
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            crate::copystat::create(|| unsafe { device.CreateSampler(&desc, at) });
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {

@@ -341,6 +341,9 @@ fn free_gb(path: &std::path::Path) -> Option<u64> {
 
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 
+/// `DARNER_PRELOAD_KEEP_MARKS=1` (off by default): a translator change keeps `warm-done.txt`.
+const KEEP_MARKS: &str = "DARNER_PRELOAD_KEEP_MARKS";
+
 const KEPT: &[&str] = &[
     "DARNER_HOME",
     // (Said by `darner_core::folders::apply`: these two came from F1's picks, not from Windows.)
@@ -348,6 +351,7 @@ const KEPT: &[&str] = &[
     "DARNER_CACHE_DIR_PICKED",
     darner_core::i18n::LANGUAGE,
     "DARNER_KEEP_OLD_SHADERS",
+    KEEP_MARKS,
     "DARNER_ADAPTER",
     "DARNER_CONFIG",
     "DARNER_GAME_DIR",
@@ -649,7 +653,8 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
     let Some(id) = darner_hle::modules::d3d12x::shader_translator_id() else { return };
     let Ok(cfg) = darner_core::Config::load() else { return };
-    match clear_stale_in(&cfg.cache_dir, &id) {
+    let env_is_1 = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    match clear_stale_in(&cfg.cache_dir, &id, keeps_marks(env_is_1(KEEP_MARKS), env_is_1("DARNER_WARM_SHARED"))) {
         Ok(Some(freed)) => println!(
             "This update translates shaders differently: the old shader cache ({:.0} MB) was deleted; shaders are made again.",
             freed as f64 / 1e6
@@ -659,10 +664,19 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
 }
 
+/// Whether a translator change keeps the done marks (`DARNER_PRELOAD_KEEP_MARKS=1`). The marks are
+/// named by the translated code (`known::names`) under a fingerprint without the translator, so a
+/// pipeline whose translation changed has a new name and is made again; one that did not keeps its
+/// mark, and the driver's cache (by content) answers for it. Not with `DARNER_WARM_SHARED=1`: those
+/// marks mean "stored in the host pipeline library", which this change deletes.
+fn keeps_marks(switch: bool, shared: bool) -> bool {
+    switch && !shared
+}
+
 /// `Some(bytes freed)` when `cache` held translated shaders or host pipeline
 /// artifacts of another translator than `id` (or had no mark) and they were
 /// deleted; the mark then names `id`.
-fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
+fn clear_stale_in(cache: &Path, id: &str, keep_marks: bool) -> std::io::Result<Option<u64>> {
     let mark = cache.join(TRANSLATOR_MARK);
     let old = match std::fs::read(&mark) {
         Ok(bytes) => String::from_utf8(bytes).ok(),
@@ -672,7 +686,7 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
     if old.as_deref().map(str::trim) == Some(id) {
         return Ok(None);
     }
-    let freed = clear_stale_artifacts_in(cache)?;
+    let freed = clear_stale_artifacts_in(cache, keep_marks)?;
     std::fs::create_dir_all(cache)?;
     std::fs::write(&mark, id)?;
     Ok(freed)
@@ -680,9 +694,9 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
 
 /// Whether a direct entry in `cache/pipelines` is a translator-dependent host
 /// build artifact rather than part of the title's recorded pipeline book.
-fn is_stale_pipeline_entry(name: &str) -> bool {
+fn is_stale_pipeline_entry(name: &str, keep_marks: bool) -> bool {
     name == "adapters"
-        || name == "warm-done.txt"
+        || (name == "warm-done.txt" && !keep_marks)
         || name == "warm-bad.txt"
         || name.starts_with("host-pipelines.")
 }
@@ -692,7 +706,7 @@ fn is_stale_pipeline_entry(name: &str) -> bool {
 /// pipeline book (`known-*.bin`, `early-pipelines.txt`, `slow-pipelines.txt`,
 /// `static-samplers.txt`). Returns `Some(bytes freed)` if any stale entry was
 /// present and removed.
-fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
+fn clear_stale_artifacts_in(cache: &Path, keep_marks: bool) -> std::io::Result<Option<u64>> {
     let mut removed = false;
     let mut freed = 0u64;
     let shaders = cache.join("shaders");
@@ -707,7 +721,7 @@ fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if !is_stale_pipeline_entry(name) {
+            if !is_stale_pipeline_entry(name, keep_marks) {
                 continue;
             }
             let path = entry.path();
@@ -761,17 +775,33 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
         Ok(crate::preload_ui::Outcome::Finished(done)) => done,
         Ok(crate::preload_ui::Outcome::PlayNow) => {
+            keep_progress(warmup_mark);
             let minutes = format!("{:.1}", began.elapsed().as_secs_f64() / 60.0);
             println!("{}", tr_format("play.preload.play_now", &[&minutes]));
             return;
         }
         Ok(crate::preload_ui::Outcome::Quit) => {
+            keep_progress(warmup_mark);
             println!("{}", tr("play.preload.quit"));
             std::process::exit(0);
         }
         Err(e) => Err(e),
     };
+    if !matches!(&done, Ok(s) if s.success()) {
+        keep_progress(warmup_mark);
+    }
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+}
+
+/// `DARNER_PRELOAD_RESUME=1`: a preload that stopped early leaves where it stood beside the mark
+/// (`preload_resume`), for the next start to say how much is left. A record that cannot be
+/// written is said and costs nothing: the next start asks as it always did.
+fn keep_progress(mark: Option<&Path>) {
+    let Some(mark) = mark.filter(|_| crate::preload_resume::on()) else { return };
+    let partial = crate::preload_ui::partial();
+    if let Err(e) = crate::preload_resume::write(mark, &partial) {
+        println!("DARNER_PRELOAD_RESUME: could not write {}: {e}", crate::preload_resume::path_for(mark).display());
+    }
 }
 
 fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
@@ -779,6 +809,9 @@ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: 
     match done {
         Ok(s) if s.success() => {
             if let Some(mark) = warmup_mark {
+                if crate::preload_resume::on() {
+                    crate::preload_resume::clear(mark);
+                }
                 // The marker records a completed preload. Its presence alone matters.
                 let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
                     std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
@@ -1477,7 +1510,7 @@ fn s_output_switches(saved: Option<&str>) -> Option<&'static [(&'static str, &'s
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
-fn stamp(seconds: u64) -> String {
+pub(crate) fn stamp(seconds: u64) -> String {
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
     // (Howard Hinnant's civil-from-days.)
     let z = days as i64 + 719_468;
@@ -2287,6 +2320,41 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     mark_path(home, program).filter(|mark| !mark.is_file())
 }
 
+/// `DARNER_WARM_SHARED=1` in this start's settings: the preload's marks leave the program
+/// out (see `warm::run`, "Warm once per translator"). Settings only: `prepare` clears every
+/// `DARNER_*` variable of the environment and sets these, so `warm::shared_on` (environment)
+/// reads the same value afterwards; an environment value not in the settings is cleared.
+fn shared_marks(s: &BTreeMap<String, String>) -> bool {
+    s.get("DARNER_WARM_SHARED").is_some_and(|v| v == "1")
+}
+
+/// The file that says a preload finished for this translator, card and driver,
+/// whatever darner.exe made it: `<home>\warmed\shared-<hash>`. `None`: no translator id.
+fn shared_mark(home: &Path) -> Option<PathBuf> {
+    let id = darner_hle::modules::d3d12x::shader_translator_id()?;
+    let card = darner_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    Some(shared_mark_in(home, &id, &card, darner_shader::emit::host::adapter_driver()))
+}
+
+fn shared_mark_in(home: &Path, translator: &str, card: &str, driver: i64) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    h.update(b"shared-library");
+    h.update(translator.as_bytes());
+    h.update(&[0]);
+    h.update(card.as_bytes());
+    h.update(&driver.to_le_bytes());
+    home.join("warmed").join(format!("shared-{}", &h.finalize().to_hex().as_str()[..16]))
+}
+
+/// The mark the window waits for: the content mark (`by_content`) when there is
+/// one and it is not there yet, else this exe's ([`warmup_mark`]).
+fn window_mark(home: &Path, program: &Path, by_content: Option<&Path>) -> Option<PathBuf> {
+    match by_content {
+        Some(mark) => (!mark.is_file()).then(|| mark.to_path_buf()),
+        None => warmup_mark(home, program),
+    }
+}
+
 /// This process was started again by an earlier one (F1's restart, or the title's own).
 fn relaunched() -> bool {
     std::env::var_os("DARNER_MENU_PLAY").is_some() || std::env::var_os("DARNER_RELAUNCHED_FROM").is_some()
@@ -2351,8 +2419,18 @@ impl Ready {
 /// pipeline book has no host pipelines made from it (deleted by hand, cleared,
 /// or of an earlier translator).
 pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
-    if ready.warmup_mark.is_some() {
-        return ready.warmup_mark.clone();
+    if let Some(mark) = &ready.warmup_mark {
+        // `DARNER_PRELOAD_RESUME=1`: an earlier preload of this darner.exe stopped and left a record.
+        // It says nothing is left (the library was saved): the mark is written and no window opens.
+        // Otherwise the window opens and says how much was left. No record: as before.
+        match resumed(mark) {
+            Some(crate::preload_resume::Resume::Finished) => {}
+            Some(crate::preload_resume::Resume::Open(left)) => {
+                crate::preload_ui::set_resume(left);
+                return ready.warmup_mark.clone();
+            }
+            None => return ready.warmup_mark.clone(),
+        }
     }
     // A start whose shaders are not fully preloaded opens the preload window (user, 2026-12-02);
     // `DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a restart.
@@ -2366,6 +2444,42 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
         println!("{}", tr("play.preload.duration"));
     }
     empty.then(|| ready.preload_mark.clone()).flatten()
+}
+
+/// What the progress record beside `mark` decides, with the switch on and a whole record there.
+/// `Finished` writes the mark (and drops the record): the start then goes on to the checks that follow.
+fn resumed(mark: &Path) -> Option<crate::preload_resume::Resume> {
+    if crate::preload_resume::on() { resumed_from_record(mark) } else { None }
+}
+
+/// Whether the start says "not fully preloaded": always, except with `DARNER_PRELOAD_RESUME` on and a
+/// record that saw the end (`preload_needed` then writes the mark and says the preload had finished).
+/// Reads the record only; nothing is written here.
+fn says_not_preloaded(mark: &Path, resume_on: bool) -> bool {
+    !(resume_on
+        && crate::preload_resume::read(mark).is_some_and(|p| p.decide() == crate::preload_resume::Resume::Finished))
+}
+
+/// [`resumed`], whatever the switch says.
+fn resumed_from_record(mark: &Path) -> Option<crate::preload_resume::Resume> {
+    let decision = crate::preload_resume::read(mark)?.decide();
+    if decision == crate::preload_resume::Resume::Finished {
+        let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+            std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark).map(drop)
+        });
+        match written {
+            Ok(()) => {
+                crate::preload_resume::clear(mark);
+                println!("DARNER_PRELOAD_RESUME: the earlier preload had finished; not asking again");
+            }
+            // Not written: the window opens as it always did.
+            Err(e) => {
+                println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
+                return None;
+            }
+        }
+    }
+    Some(decision)
 }
 
 /// The title's pipeline book is there (what a preload makes from) but no host
@@ -2575,9 +2689,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // `--set DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a
     // restart (F1's, or the title's own): the start before it already asked.
     let first_start = s.get("DARNER_FIRST_START_PRELOAD").is_none_or(|v| v != "0") && !relaunched();
-    let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
-    let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
-    if warmup_mark.is_some() {
+    // `DARNER_WARM_SHARED=1`: the preload's "done" mark is by content (translator, card, driver), not by
+    // this exe's bytes: the pipelines are in the host library, which any build of the same translator reads.
+    let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
+    let warmup_mark = if restart || named_cache || !first_start { None } else { window_mark(&home, &program, by_content.as_deref()) };
+    let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
+    if let Some(mark) = &warmup_mark
+        && says_not_preloaded(mark, crate::preload_resume::on())
+    {
         println!("{}", tr("play.preload.incomplete"));
         println!("{}", tr("play.preload.skip_hint"));
     }
@@ -2968,7 +3087,7 @@ mod tests {
             put(file, 9);
         }
         put("images/title.dll", 7);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(29));
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), Some(29));
         assert!(!cache.join("shaders").exists());
         for gone in [
             "pipelines/host-pipelines.bin",
@@ -2988,27 +3107,61 @@ mod tests {
         // The same translator: what it made is kept.
         put("shaders/00/b.bin", 4);
         put("pipelines/adapters/gpu0/host-pipelines.bin", 8);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), None);
         assert!(cache.join("shaders/00/b.bin").is_file());
         assert!(cache.join("pipelines/adapters/gpu0/host-pipelines.bin").is_file());
         // Another one: deleted again, the pipeline book still kept, and the mark names it.
-        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(12));
+        assert_eq!(clear_stale_in(&cache, "newer 1", false).unwrap(), Some(12));
         for kept in book {
             assert!(cache.join(kept).is_file(), "{kept} should survive a second translator change");
         }
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newer 1");
         // Only the pipeline book present (no stale artifacts): nothing deleted, mark written.
         let _ = std::fs::remove_file(cache.join(TRANSLATOR_MARK));
-        assert_eq!(clear_stale_in(&cache, "newest 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "newest 1", false).unwrap(), None);
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newest 1");
         for kept in book {
             assert!(cache.join(kept).is_file());
         }
         // No cache yet: nothing to delete, the mark is written.
         let _ = std::fs::remove_dir_all(&cache);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), None);
         assert!(cache.join(TRANSLATOR_MARK).is_file());
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn done_marks_survive_a_translator_change_only_when_asked() {
+        let cache = std::env::temp_dir().join(format!("darner-keep-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let put = |file: &str| {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"0123456789abcdef name
+").unwrap();
+        };
+        let all = ["shaders/00/a.bin", "pipelines/host-pipelines.bin", "pipelines/warm-bad.txt", "pipelines/warm-done.txt"];
+        for file in all {
+            put(file);
+        }
+        // Kept: the mark. Everything else of another translator goes as before.
+        assert!(clear_stale_in(&cache, "new 1", true).unwrap().is_some());
+        assert!(cache.join("pipelines/warm-done.txt").is_file());
+        for gone in ["shaders", "pipelines/host-pipelines.bin", "pipelines/warm-bad.txt"] {
+            assert!(!cache.join(gone).exists(), "{gone}");
+        }
+        // Off: deleted, exactly as on main.
+        for file in all {
+            put(file);
+        }
+        assert!(clear_stale_in(&cache, "newer 1", false).unwrap().is_some());
+        assert!(!cache.join("pipelines/warm-done.txt").exists());
+        let _ = std::fs::remove_dir_all(&cache);
+        // The switch is off by default and never with shared marks.
+        assert!(!keeps_marks(false, false));
+        assert!(keeps_marks(true, false));
+        assert!(!keeps_marks(true, true));
+        assert!(stale_switch("DARNER_PRELOAD") && !stale_switch(KEEP_MARKS));
     }
 
     #[test]
@@ -3031,6 +3184,83 @@ mod tests {
         finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
         assert!(mark.is_file());
         assert!(warmup_mark(dir.path(), &program).is_none());
+    }
+
+    #[test]
+    fn shared_preload_mark_is_by_content_not_by_exe() {
+        let home = Path::new("h");
+        let a = shared_mark_in(home, "t1", "card", 7);
+        assert_eq!(a, shared_mark_in(home, "t1", "card", 7));
+        assert_ne!(a, shared_mark_in(home, "t2", "card", 7), "translator");
+        assert_ne!(a, shared_mark_in(home, "t1", "card2", 7), "card");
+        assert_ne!(a, shared_mark_in(home, "t1", "card", 8), "driver");
+        assert!(a.starts_with("h/warmed") || a.starts_with(r"h\warmed"));
+    }
+
+    #[test]
+    fn two_exes_share_the_window_mark_only_when_asked() {
+        use std::os::windows::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.exe"), dir.path().join("two.exe"));
+        std::fs::write(&one, b"build one").unwrap();
+        std::fs::write(&two, b"build two").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+        // Off: each exe has its own mark.
+        assert_ne!(window_mark(dir.path(), &one, None), window_mark(dir.path(), &two, None));
+        // On: both wait for the same mark; once one preload wrote it, neither opens the window.
+        assert_eq!(window_mark(dir.path(), &one, Some(&shared)), Some(shared.clone()));
+        assert_eq!(window_mark(dir.path(), &two, Some(&shared)), Some(shared.clone()));
+        finish_preload(Ok(std::process::ExitStatus::from_raw(0)), Some(&shared), 0.0);
+        assert!(window_mark(dir.path(), &one, Some(&shared)).is_none());
+        assert!(window_mark(dir.path(), &two, Some(&shared)).is_none());
+        // Off again: the exe's own mark is still missing.
+        assert!(window_mark(dir.path(), &two, None).is_some());
+    }
+
+    #[test]
+    fn shared_marks_follow_the_setting() {
+        let on = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "1".to_owned())]);
+        let off = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "0".to_owned())]);
+        assert!(shared_marks(&on));
+        assert!(!shared_marks(&off));
+        // Not in the settings: the environment's value is cleared by `prepare`, so it counts for nothing.
+        assert!(!shared_marks(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_record_that_saw_the_end_writes_the_mark_and_another_opens_the_window() {
+        use crate::preload_resume::{Left, Partial, Resume, path_for, read, write};
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("warmed").join("0123456789abcdef");
+        assert_eq!(resumed_from_record(&mark), None);
+
+        let stopped = Partial { step: 2, done: 100, total: 400, finished: false };
+        write(&mark, &stopped).unwrap();
+        assert_eq!(resumed_from_record(&mark), Some(Resume::Open(Some(Left { count: 300, files: false }))));
+        assert!(!mark.exists());
+        assert_eq!(read(&mark), Some(stopped));
+
+        write(&mark, &Partial { step: 3, done: 5, total: 5, finished: true }).unwrap();
+        assert_eq!(resumed_from_record(&mark), Some(Resume::Finished));
+        assert!(mark.is_file());
+        assert!(!path_for(&mark).exists());
+    }
+
+    #[test]
+    fn the_not_preloaded_warning_is_not_said_for_a_finished_record() {
+        use crate::preload_resume::{Partial, write};
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("warmed").join("0123456789abcdef");
+        assert!(says_not_preloaded(&mark, true), "no record");
+        assert!(says_not_preloaded(&mark, false));
+
+        write(&mark, &Partial { step: 2, done: 100, total: 400, finished: false }).unwrap();
+        assert!(says_not_preloaded(&mark, true), "unfinished record");
+
+        write(&mark, &Partial { step: 3, done: 5, total: 5, finished: true }).unwrap();
+        assert!(!says_not_preloaded(&mark, true), "finished record");
+        assert!(says_not_preloaded(&mark, false), "switch off: as on main");
+        assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
     }
 
     /// The default bindings are written where there is no file, and a file that is there is

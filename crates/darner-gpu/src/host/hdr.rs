@@ -407,6 +407,27 @@ mod tests {
         }
     }
 
+    /// The composer's PQ exposure step (decode, scale, encode, clamp) in f64: an EV offset
+    /// scales nits by 2^EV, and the round trip with no offset gives the signal back.
+    #[test]
+    fn pq_exposure_round_trip() {
+        let decode = |n: f64| {
+            let p = n.powf(1.0 / PQ_M2);
+            ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1) * 10000.0
+        };
+        for nits in [0.5, 10.0, 100.0, 203.0, 1000.0] {
+            let signal = pq_encode(nits);
+            assert!((decode(signal) - nits).abs() / nits < 1e-6, "{nits}");
+            for ev in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                let scaled = pq_encode(decode(signal) * f64::from(crate::compose::exposure_scale(ev)));
+                assert!((scaled - pq_encode(nits * 2f64.powf(f64::from(ev)))).abs() < 1e-5, "{nits} {ev}");
+                assert_eq!(ev > 0.0, scaled > signal + 1e-9, "{nits} {ev}");
+            }
+        }
+        // Scaled past the top of the range it clamps to the PQ maximum.
+        assert!((pq_encode(10000.0 * 2.0) - 1.0).abs() < 1e-9);
+    }
+
     /// The shaders carry the matrix's seven digits and the curve's constants.
     #[test]
     fn the_shaders_carry_the_same_numbers() {
