@@ -7326,6 +7326,34 @@ mod landing_tests {
         drop(room);
     }
 
+    /// `DARNER_NO_MIRROR`: a copy that keeps no mirror is not looked at 4 KiB
+    /// at a time ([`super::take_blocks`]). Its mirror, let go, still holds
+    /// what it held then; title memory holds that again in all but one page.
+    /// What the card's side holds is not known here, so every page written
+    /// since goes up, and the mirror is left as it is.
+    #[test]
+    fn a_copy_without_its_mirror_is_not_compared_block_by_block() {
+        use std::sync::atomic::Ordering;
+        const PAGES: usize = 4;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.card.as_ref().unwrap().nomirror.off.store(true, Ordering::Release);
+        assert!(copy.mirrorless());
+        // SAFETY: in `room`.
+        unsafe { ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9) };
+        copy.take(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(super::joined(dirty), [(0, PAGES * KERNEL_PAGE)], "every page written goes up");
+        assert_eq!(side[KERNEL_PAGE + 100], 7, "the mirror let go is not written");
+        copy.take_landed(title, title + KERNEL_PAGE, true);
+        assert_eq!(copy.take_dirty(), [(0, KERNEL_PAGE)]);
+        copy.card.as_ref().unwrap().nomirror.off.store(false, Ordering::Release);
+        drop(room);
+    }
+
     #[test]
     fn take_batches_dirty_runs_for_whole_and_diff_paths() {
         use super::PAGE;
@@ -10134,9 +10162,15 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
     /// page of it is looked at so ([`take_blocks`]).
+    ///
+    /// A copy that keeps no mirror ([`Shadow::mirrorless`]) has nothing to
+    /// compare with: [`Shadow::copy`] notes the range to go up.
     fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if self.mirrorless() {
+            return self.copy(from, to);
         }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
@@ -10229,8 +10263,12 @@ impl Shadow {
             if known && self.card.is_some() && !crate::host::upcheck::on() {
                 // Copies with `left` may hold GPU-only shader writes absent from both title
                 // memory and the CPU side, so a title rewrite to the prior value must go up whole.
-                let blocks = take_blocks() && !self.left.load(Ordering::Relaxed);
-                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                // So may a copy that keeps no mirror (`DARNER_NO_MIRROR`): its sends read title
+                // memory, and the mirror let go holds what it held then (a file's view), or
+                // nothing known (private pages discarded), not what the card's side holds.
+                let mirrored = !self.mirrorless();
+                let blocks = take_blocks() && mirrored && !self.left.load(Ordering::Relaxed);
+                if blocks || (mirrored && self.landing.load(Ordering::Acquire) && land_echo()) {
                     return self.take_landed(from, to, blocks);
                 }
             }
