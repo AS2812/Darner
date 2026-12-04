@@ -125,17 +125,17 @@ pub fn chinese() -> bool {
     SELECTED.get().copied().flatten().is_some_and(|locale| locale.tag == "zh-CN")
 }
 
-fn lookup_in(selected: Option<&'static Catalog>, key: &str) -> Option<&'static str> {
-    selected.and_then(|locale| locale.message(key))
-        .or_else(|| CATALOGS[ENGLISH].message(key))
-}
-
 pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(SELECTED.get().copied().flatten(), key)
 }
 
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
+}
+
+fn lookup_in(selected: Option<&'static Catalog>, key: &str) -> Option<&'static str> {
+    selected.and_then(|locale| locale.message(key))
+        .or_else(|| CATALOGS[ENGLISH].message(key))
 }
 
 fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
