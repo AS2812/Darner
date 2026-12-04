@@ -962,3 +962,6 @@ foreach ($l in $logs) {
 }
 if ($logs.Count) { Write-Host ''; Write-Host "Runs so far: $runsFile (-Compare compares them by settings)" }
 else { Write-Host "darner.exe ended (code $code) without a new log in $(Join-Path $vhome 'logs')." }
+
+# Pass the runner result to callers after the run summary.
+exit $code
