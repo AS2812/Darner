@@ -244,8 +244,9 @@ bool covered_scene_row(float2 uv) {
     // Both edges must be covered and the middle of the overlay must be open.
     // Leave a full-screen fade or a black loading background alone.
     [branch]
-    if (!black_overlay_row(0.005) || !black_overlay_row(0.995)
-        || black_overlay_row(0.5)) return false;
+    if (!black_overlay_row(lerp(over_place.y, over_place.w, 0.005))
+        || !black_overlay_row(lerp(over_place.y, over_place.w, 0.995))
+        || black_overlay_row(lerp(over_place.y, over_place.w, 0.5))) return false;
 
     // The scene under the strip must reach the frame edge. Check both sides
     // outside the legacy UI and the middle; leave a black scene unchanged.
@@ -328,7 +329,8 @@ float4 composite(V v, out float4 o) {
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
     [branch]
-    if (clear_cinematic_bars != 0 && (v.uv.y < 0.16 || v.uv.y > 0.84)
+    if (clear_cinematic_bars != 0 && (v.uv.y < lerp(over_place.y, over_place.w, 0.16)
+        || v.uv.y > lerp(over_place.y, over_place.w, 0.84))
         && opaque_black(o) && covered_scene_row(v.uv)) {
         o = 0;
     }
@@ -776,7 +778,7 @@ mod tests {
     /// Renders a `W`x1 output from a uniform scene and a uniform overlay
     /// placed at `dest` (uv), with the menu-sides switch, on WARP.
     fn menu_sides_on_warp(scene_color: [f32; 4], overlay_color: [f32; 4], dest: [f32; 4], sides: bool) -> Vec<[u8; 4]> {
-        menu_sides_grid_on_warp(scene_color, overlay_color, dest, sides, 1, 0)
+        menu_sides_grid_on_warp(scene_color, overlay_color, dest, sides, 1, 0, false)
     }
 
     /// `H` rows; with `bars` rows over zero, the interface is clear but for
@@ -789,6 +791,7 @@ mod tests {
         sides: bool,
         rows: u32,
         bars: i32,
+        clear_bars: bool,
     ) -> Vec<[u8; 4]> {
         use crate::indirect::tests::WarpHarness;
         const W: u32 = 40;
@@ -885,6 +888,7 @@ mod tests {
             }
             constants[16] = 1;
             constants[20] = 1.0f32.to_bits();
+            constants[21] = u32::from(clear_bars);
             constants[22] = u32::from(sides);
             l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
             l.SetGraphicsRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
@@ -957,18 +961,38 @@ mod tests {
         // Letterbox bars along the top and bottom of the interface: not a
         // menu (no softened picture), the bars reach the output's edges, the
         // picture between them is the scene.
-        let out = menu_sides_grid_on_warp(scene, [0.0, 0.0, 0.0, 1.0], dest, true, 40, 6);
+        let out = menu_sides_grid_on_warp(scene, [0.0, 0.0, 0.0, 1.0], dest, true, 40, 6, false);
         assert!(near(at(&out, 1), [0.0, 0.0, 0.0]), "above a letterbox: {:?}", at(&out, 1));
         assert!(near(at(&out, 38), [0.0, 0.0, 0.0]), "below a letterbox: {:?}", at(&out, 38));
         assert!(near(at(&out, 20), [0.5, 0.25, 0.75]), "between the bars: {:?}", at(&out, 20));
         // Switched off: the picture above and below left as it is.
-        let out = menu_sides_grid_on_warp(scene, [0.0, 0.0, 0.0, 1.0], dest, false, 40, 6);
+        let out = menu_sides_grid_on_warp(scene, [0.0, 0.0, 0.0, 1.0], dest, false, 40, 6, false);
         assert!(near(at(&out, 1), [0.5, 0.25, 0.75]), "switched off: {:?}", at(&out, 1));
         // A full-screen menu there: the picture above it darkened.
         let menu = [0.1, 0.2, 0.3, 1.0];
-        let out = menu_sides_grid_on_warp(scene, menu, dest, true, 40, 0);
+        let out = menu_sides_grid_on_warp(scene, menu, dest, true, 40, 0, false);
         assert!(near(at(&out, 1), [0.2, 0.1, 0.3]), "above a menu: {:?}", at(&out, 1));
         assert!(near(at(&out, 20), [0.1, 0.2, 0.3]), "the menu: {:?}", at(&out, 20));
+    }
+
+    #[test]
+    fn clearing_cinematic_bars_uses_the_edges_of_the_centered_interface() {
+        let scene = [0.5, 0.25, 0.75, 1.0];
+        let black = [0.0, 0.0, 0.0, 1.0];
+        // Six black rows at either end of the source overlay. At 4:3 and
+        // 16:10 these rows begin inside the output, not at its top edge.
+        for (inset, bar_row) in [(0.125, 6), (0.05, 3)] {
+            let dest = [0.0, inset, 1.0, 1.0 - inset];
+            let out = menu_sides_grid_on_warp(scene, black, dest, true, 40, 6, true);
+            for row in [bar_row, 20, 39 - bar_row] {
+                let pixel = out[row * 40 + 20];
+                assert!((0..3).all(|c| (f32::from(pixel[c]) - 255.0 * scene[c]).abs() <= 3.0),
+                    "inset {inset}, row {row}: {pixel:?}");
+            }
+            // A full, opaque black overlay is a fade and must still cover the scene.
+            let fade = menu_sides_grid_on_warp(scene, black, dest, true, 40, 0, true);
+            assert_eq!(fade[bar_row * 40 + 20], [0, 0, 0, 255]);
+        }
     }
 
     #[test]
