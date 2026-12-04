@@ -371,6 +371,15 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = darner_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // `DARNER_ASPECT` is a Series X choice (F1 hides it on Series S): a value
+    // left from Series X would size the Series S UI targets for another
+    // width than its UI pool (`ui_pool_s_bytes`) and stop the title at start.
+    if asked.series_s && std::env::var_os("DARNER_ASPECT").is_some_and(|v| !v.is_empty()) {
+        println!("display        DARNER_ASPECT is left out on Series S (it is a Series X choice)");
+        // SAFETY: nothing else reads the environment yet; the output size is
+        // first asked for below.
+        unsafe { std::env::remove_var("DARNER_ASPECT") };
+    }
     // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
     // also when frame generation alone would keep it at the picture's size.
     if asked.fit_console() {

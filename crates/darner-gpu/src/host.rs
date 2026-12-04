@@ -20328,10 +20328,13 @@ impl Host {
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     crate::barstat::rb(list, &pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
-                    let capture_ui = overlay_centered && !video
+                    // (With HDR, Streamline is given no UI plane: none is made.)
+                    let capture_ui = overlay_centered && !video && !crate::host::hdr_active()
                         && crate::streamline::framegen_kind() == Some("DLSS")
                         && crate::streamline::framegen_wanted() != 0;
                     let clear_bars = overlay_centered && crate::asked_for!("DARNER_REMOVE_CINEMA_BARS");
+                    // Only where the interface is centred at its own shape.
+                    let menu_sides = overlay_centered && crate::compose::menu_sides();
                     match composer.record(
                         self,
                         compose_slot,
@@ -20342,6 +20345,7 @@ impl Host {
                         (width, height),
                         capture_ui,
                         clear_bars,
+                        menu_sides,
                     ) {
                         Ok(ui) => centered_ui = ui,
                         Err(err) => {
@@ -20404,6 +20408,7 @@ impl Host {
                     None,
                     &back,
                     (width, height),
+                    false,
                     false,
                     false,
                 ) {

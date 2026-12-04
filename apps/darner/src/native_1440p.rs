@@ -360,11 +360,22 @@ fn prepare_for(image: &mut PreparedImage, render_1080p: bool, series_s: bool, ou
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { output };
-    *scale = (render_width as f32 / output.0 as f32).to_le_bytes();
+    // 1080 to 1440 is three quarters of the output each way, whatever its
+    // shape: 1920x1080 at 16:9, 2580x1080 at 21:9, 1440x1080 at 4:3 (the
+    // title scales both sides by this one factor).
+    let (render_width, render_height) = if render_1080p { render_1080p_size(output) } else { output };
+    *scale = (render_height as f32 / output.1 as f32).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
     Ok((render_width, render_height))
+}
+
+/// The scene of `DARNER_RENDER_1080P` (F1 RESOLUTION 1920X1080 TO 2560X1440):
+/// 1080 lines, at the output's shape, so every aspect ratio saves the same
+/// share of the drawing (the title scales both sides by one factor).
+fn render_1080p_size(output: (u32, u32)) -> (u32, u32) {
+    let width = (u64::from(output.0) * 1080 + u64::from(output.1) / 2) / u64::from(output.1.max(1));
+    (width as u32, 1080)
 }
 
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
@@ -524,6 +535,16 @@ mod tests {
     /// The pool sizes by the formula: Series S's stock one (1920x1080
     /// targets), the 1440p one, and Series S's at a 3840x2160 output.
     #[test]
+    fn render_1080p_keeps_the_output_shape() {
+        assert_eq!(render_1080p_size(DEFAULT), (1920, 1080));
+        assert_eq!(render_1080p_size((3440, 1440)), (2580, 1080));
+        assert_eq!(render_1080p_size((5120, 1440)), (3840, 1080));
+        assert_eq!(render_1080p_size((2304, 1440)), (1728, 1080));
+        assert_eq!(render_1080p_size((1920, 1440)), (1440, 1080));
+        assert_eq!(render_1080p_size((3840, 2160)), (1920, 1080));
+    }
+
+    #[test]
     fn ui_pool_sizes() {
         assert_eq!(ui_pool_bytes((1920, 1080)).unwrap(), 0x520_0000);
         assert_eq!(ui_pool_bytes(DEFAULT).unwrap(), 0x5e0_0000);
@@ -632,7 +653,7 @@ mod tests {
             (DEFAULT, false, DEFAULT),
             (DEFAULT, true, (1920, 1080)),
             ((3440, 1440), false, (3440, 1440)),
-            ((3440, 1440), true, (1920, 1080)),
+            ((3440, 1440), true, (2580, 1080)),
             ((5120, 1440), false, (5120, 1440)),
         ] {
             let mut image = darner_loader::prepare(&bytes).unwrap();
