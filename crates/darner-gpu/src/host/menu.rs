@@ -3507,13 +3507,13 @@ impl Menu {
     }
 
     /// Updates hover selection only when the cursor actually moved (`!= last_cursor`).
-    fn handle_hover(&mut self, cursor: Option<(u32, u32)>) -> Option<BoxHit> {
+    fn handle_hover(&mut self, cursor: Option<(u32, u32)>) {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
-            return None;
+            return;
         }
         let Some(pos) = cursor else {
             self.last_cursor = None;
-            return None;
+            return;
         };
         let hit = self.hit_test(pos);
         if self.last_cursor != Some(pos) {
@@ -3544,7 +3544,6 @@ impl Menu {
                 }
             }
         }
-        hit
     }
 
     /// Runs Enter / Left-Click logic in `picking` mode for the selected `import_at`.
@@ -3728,8 +3727,10 @@ impl Menu {
             return;
         }
         let toggles = pressed.iter().filter(|key| matches!(key, MenuKey::Pad(VK_F1))).count();
-        let cursor = if was_open { self.cursor() } else { None };
-        let mut pending_hit = if was_open { self.handle_hover(cursor) } else { None };
+        if was_open {
+            let cursor = self.cursor();
+            self.handle_hover(cursor);
+        }
         for event in pressed {
             let vk = match event {
                 MenuKey::Mouse { vk, down, position } => {
@@ -3771,7 +3772,6 @@ impl Menu {
                         self.handle_right_click();
                     }
 
-                    pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                     continue;
                 }
                 MenuKey::Keyboard(vk) => vk,
@@ -3786,14 +3786,12 @@ impl Menu {
                 }
                 self.note.clear();
                 self.changed = true;
-                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             // Esc in AUTO-DETECT's list goes back to the settings (UNDO goes with it).
             if open && vk == VK_ESCAPE && self.auto.done.take().is_some() {
                 self.note.clear();
                 self.changed = true;
-                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             // Esc in the list of saves goes back to the settings.
@@ -3801,7 +3799,6 @@ impl Menu {
                 self.picking = false;
                 self.note.clear();
                 self.changed = true;
-                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
@@ -3824,7 +3821,6 @@ impl Menu {
                 } else {
                     self.close_menu();
                 }
-                pending_hit = None;
                 continue;
             }
             if !open {
@@ -3846,7 +3842,6 @@ impl Menu {
                     _ => {}
                 }
                 self.changed = true;
-                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             if let Some(done) = self.auto.done.as_mut() {
@@ -3857,7 +3852,6 @@ impl Menu {
                     _ => {}
                 }
                 self.changed = true;
-                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             if let Some(b) = self.binds.as_mut() {
@@ -3883,7 +3877,6 @@ impl Menu {
                     }
                 }
                 self.changed = true;
-                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             match vk {
@@ -3927,7 +3920,6 @@ impl Menu {
                 _ => {}
             }
             self.changed = true;
-            pending_hit = cursor.and_then(|pos| self.hit_test(pos));
         }
         if Self::open() {
             let notches = crate::take_settings_menu_wheel_notches();
