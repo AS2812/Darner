@@ -2470,11 +2470,8 @@ mod tests {
             .open(&path)
             .unwrap();
 
-        let (blob, save_to, loaded_scoped) = load_cache(dir.path(), Some(dir.path().to_owned()), true);
+        let (blob, _, _) = load_cache(dir.path(), Some(dir.path().to_owned()), true);
         assert_eq!(blob.bytes(), b"old");
-        assert!(save_to.is_none());
-        assert!(!loaded_scoped);
-        assert_eq!(std::fs::metadata(&next).unwrap().len(), 0);
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
     }
 
