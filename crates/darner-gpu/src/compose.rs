@@ -260,26 +260,23 @@ bool covered_scene_row(float2 uv) {
 // menu, briefs) fills it edge to edge; the HUD leaves its edges clear.
 bool interface_inset_x() { return over_place.x > 0.002; }
 bool interface_inset_y() { return over_place.y > 0.002; }
+// All four edges, not only the free ones: a cutscene's letterbox bars cover
+// the top and bottom edges (the free ones at 16:10 and 4:3), never the sides.
 bool menu_open() {
     float covered = 0;
+    float w = over_place.z - over_place.x;
+    float h = over_place.w - over_place.y;
     [unroll]
     for (uint i = 0; i < 6; ++i) {
         float t = 0.2 + 0.12 * i;
-        float2 a, b;
-        if (interface_inset_x()) {
-            float w = over_place.z - over_place.x;
-            float y = lerp(over_place.y, over_place.w, t);
-            a = float2(over_place.x + 0.004 * w, y);
-            b = float2(over_place.z - 0.004 * w, y);
-        } else {
-            float h = over_place.w - over_place.y;
-            float x = lerp(over_place.x, over_place.z, t);
-            a = float2(x, over_place.y + 0.004 * h);
-            b = float2(x, over_place.w - 0.004 * h);
-        }
-        covered += plane(over, over_source, over_place, a).a + plane(over, over_source, over_place, b).a;
+        float y = lerp(over_place.y, over_place.w, t);
+        float x = lerp(over_place.x, over_place.z, t);
+        covered += plane(over, over_source, over_place, float2(over_place.x + 0.004 * w, y)).a
+            + plane(over, over_source, over_place, float2(over_place.z - 0.004 * w, y)).a
+            + plane(over, over_source, over_place, float2(x, over_place.y + 0.004 * h)).a
+            + plane(over, over_source, over_place, float2(x, over_place.w - 0.004 * h)).a;
     }
-    return covered >= 12 * 0.9;
+    return covered >= 24 * 0.9;
 }
 // The scene behind a menu, out of focus: an even disc (64 taps on a
 // golden-angle spiral, a radius of 1.5% of the width), darkened.
@@ -765,12 +762,26 @@ mod tests {
     /// Renders a `W`x1 output from a uniform scene and a uniform overlay
     /// placed at `dest` (uv), with the menu-sides switch, on WARP.
     fn menu_sides_on_warp(scene_color: [f32; 4], overlay_color: [f32; 4], dest: [f32; 4], sides: bool) -> Vec<[u8; 4]> {
+        menu_sides_grid_on_warp(scene_color, overlay_color, dest, sides, 1, 0)
+    }
+
+    /// `H` rows; with `bars` rows over zero, the interface is clear but for
+    /// `bars` opaque rows of `overlay_color` at its top and bottom (a
+    /// cutscene's letterbox). Row-major output.
+    fn menu_sides_grid_on_warp(
+        scene_color: [f32; 4],
+        overlay_color: [f32; 4],
+        dest: [f32; 4],
+        sides: bool,
+        rows: u32,
+        bars: i32,
+    ) -> Vec<[u8; 4]> {
         use crate::indirect::tests::WarpHarness;
         const W: u32 = 40;
         let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let composer = Composer::for_device(&gpu.device, format).unwrap();
-        let (readback, mapped, _) = gpu.shared_buffer(256);
+        let (readback, mapped, _) = gpu.shared_buffer(256 * u64::from(rows));
         // SAFETY: every resource and descriptor remains alive until the
         // harness fence completes; all transitions and view formats agree.
         unsafe {
@@ -783,7 +794,7 @@ mod tests {
                         &D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                             Width: u64::from(W),
-                            Height: 1,
+                            Height: rows,
                             DepthOrArraySize: 1,
                             MipLevels: 1,
                             Format: format,
@@ -825,7 +836,16 @@ mod tests {
                 gpu.device.CreateRenderTargetView(*resource, None, rtv(i));
             }
             l.ClearRenderTargetView(rtv(0), &scene_color, None);
-            l.ClearRenderTargetView(rtv(1), &overlay_color, None);
+            if bars > 0 {
+                l.ClearRenderTargetView(rtv(1), &[0.0; 4], None);
+                let edges = [
+                    windows::Win32::Foundation::RECT { left: 0, right: W as i32, top: 0, bottom: bars },
+                    windows::Win32::Foundation::RECT { left: 0, right: W as i32, top: rows as i32 - bars, bottom: rows as i32 },
+                ];
+                l.ClearRenderTargetView(rtv(1), &overlay_color, Some(&edges));
+            } else {
+                l.ClearRenderTargetView(rtv(1), &overlay_color, None);
+            }
             let srv_step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             for (i, resource) in [&base, &overlay].iter().enumerate() {
                 gpu.device.CreateShaderResourceView(
@@ -855,8 +875,8 @@ mod tests {
             l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
             l.SetGraphicsRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
             l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            l.RSSetViewports(&[D3D12_VIEWPORT { Width: W as f32, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
-            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, right: W as i32, top: 0, bottom: 1 }]);
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: W as f32, Height: rows as f32, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, right: W as i32, top: 0, bottom: rows as i32 }]);
             l.DrawInstanced(3, 1, 0, 0);
             crate::barstat::rb(l, &[crate::host::transition(
                 &output,
@@ -869,7 +889,7 @@ mod tests {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: W, Height: 1, Depth: 1, RowPitch: 256 },
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: W, Height: rows, Depth: 1, RowPitch: 256 },
                     },
                 },
             };
@@ -880,7 +900,10 @@ mod tests {
             };
             l.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
             gpu.submit_and_wait();
-            std::slice::from_raw_parts(mapped, W as usize * 4).chunks(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+            std::slice::from_raw_parts(mapped, 256 * rows as usize)
+                .chunks(256)
+                .flat_map(|row| row[..W as usize * 4].chunks(4).map(|p| [p[0], p[1], p[2], p[3]]))
+                .collect()
         }
     }
 
@@ -907,6 +930,26 @@ mod tests {
         // A whole-screen interface (16:9 output): nothing to soften.
         let out = menu_sides_on_warp(scene, menu, [0.0, 0.0, 1.0, 1.0], true);
         assert!(near(out[2], [0.1, 0.2, 0.3]), "16:9: {:?}", out[2]);
+    }
+
+    #[test]
+    fn a_cutscenes_letterbox_is_not_a_menu_on_warp() {
+        let scene = [0.5, 0.25, 0.75, 1.0];
+        let near = |a: [u8; 4], b: [f32; 3]| (0..3).all(|c| (f32::from(a[c]) - b[c] * 255.0).abs() <= 3.0);
+        // A taller output (4:3): the interface centred over the middle 3/4,
+        // its free edges the top and bottom. Row 1 is above it, row 20 its middle.
+        let dest = [0.0, 0.125, 1.0, 0.875];
+        let at = |out: &[[u8; 4]], row: usize| out[row * 40 + 20];
+        // Letterbox bars along the top and bottom of the interface: the
+        // picture above and below is left as it is.
+        let out = menu_sides_grid_on_warp(scene, [0.0, 0.0, 0.0, 1.0], dest, true, 40, 6);
+        assert!(near(at(&out, 1), [0.5, 0.25, 0.75]), "above a letterbox: {:?}", at(&out, 1));
+        assert!(near(at(&out, 38), [0.5, 0.25, 0.75]), "below a letterbox: {:?}", at(&out, 38));
+        // A full-screen menu there: the picture above it darkened.
+        let menu = [0.1, 0.2, 0.3, 1.0];
+        let out = menu_sides_grid_on_warp(scene, menu, dest, true, 40, 0);
+        assert!(near(at(&out, 1), [0.2, 0.1, 0.3]), "above a menu: {:?}", at(&out, 1));
+        assert!(near(at(&out, 20), [0.1, 0.2, 0.3]), "the menu: {:?}", at(&out, 20));
     }
 
     #[test]
