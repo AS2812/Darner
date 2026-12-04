@@ -88,7 +88,7 @@ unsafe impl Sync for Host {}
 /// texture (a device hang).
 const RETIRED_SHARDS: usize = 16;
 
-/// Whether the card called `name` cannot use Resizable BAR at all, so turning it on in the BIOS
+/// Whether the card cannot use Resizable BAR (except RX 5000), so turning it on in the BIOS
 /// does nothing (#82): NVIDIA before the RTX 30 series (GTX, RTX 20, TITAN, older Quadro) and
 /// AMD before the RX 6000 series. Unknown names count as able.
 fn no_resizable_bar(name: &str) -> bool {
@@ -97,18 +97,24 @@ fn no_resizable_bar(name: &str) -> bool {
         || n.contains("RTX 20")
         || n.contains("TITAN")
         || n.contains("QUADRO");
-    let amd_old = n.contains("RX 5") || n.contains("RX 4") || n.contains("VEGA") || n.contains("RADEON VII");
+    let rx_500 = n.split("RX 5").skip(1).any(|suffix| {
+        suffix.bytes().take_while(u8::is_ascii_digit).count() == 2
+    });
+    let amd_old = rx_500 || n.contains("RX 4") || n.contains("VEGA") || n.contains("RADEON VII");
     nvidia_old || amd_old
 }
 
 #[cfg(test)]
 #[test]
 fn resizable_bar_by_card_name() {
-    for old in ["NVIDIA GeForce RTX 2070 SUPER", "NVIDIA GeForce GTX 1660 Ti", "NVIDIA TITAN RTX", "AMD Radeon RX 5700 XT", "Radeon RX 580", "AMD Radeon RX Vega 64"] {
+    for old in ["NVIDIA GeForce RTX 2070 SUPER", "NVIDIA GeForce GTX 1660 Ti", "NVIDIA TITAN RTX", "Radeon RX 480", "Radeon RX 550/550 Series", "Radeon RX 580", "AMD Radeon RX Vega 64"] {
         assert!(no_resizable_bar(old), "{old}");
     }
     for able in ["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 4090", "AMD Radeon RX 6700 XT", "AMD Radeon RX 7900 XTX", "AMD Radeon RX 9070 XT", "Intel(R) Arc(TM) A770 Graphics", "NVIDIA RTX A4000"] {
         assert!(!no_resizable_bar(able), "{able}");
+    }
+    for rdna in ["AMD Radeon RX 5500 XT", "AMD Radeon RX 5600 XT", "AMD Radeon RX 5700 XT"] {
+        assert!(!no_resizable_bar(rdna), "{rdna}");
     }
 }
 static RETIRED: [Mutex<RetirementQueue<Retired>>; RETIRED_SHARDS] =
@@ -21552,9 +21558,9 @@ impl Host {
                     crate::start_notice::add(&["This card has no Resizable BAR, so its memory", "is not mapped: slower, and nothing to change", ""]);
                 } else {
                     tracing::warn!(
-                        "the CPU cannot map the card's memory: Resizable BAR is off in the BIOS (or the driver is too old for GPU upload heaps); slower, less tested, and in players' logs about three times as many device losses an hour"
+                        "the CPU cannot map the card's memory: GPU upload heaps are unavailable; check driver support and whether Resizable BAR is enabled"
                     );
-                    crate::start_notice::add(&["Resizable BAR is off: turn it on in the BIOS", "(Above 4G Decoding and Re-Size BAR) for speed,", "and the card is lost (device removed) far less often", ""]);
+                    crate::start_notice::add(&["The card's memory is not mapped: check GPU upload", "heap support in the driver and Resizable BAR in the BIOS", "(Above 4G Decoding and Re-Size BAR)", ""]);
                 }
             }
             supported
