@@ -747,9 +747,10 @@ fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
         };
         if next.try_exists()? && let Err(promotion) = std::fs::rename(&next, &path) {
             // An open reader can block replacement of the primary on Windows.
+            // A zero-byte pending file is present but cannot replace the primary.
             return match Blob::read(&next)? {
+                Some(Blob::None) | None => Err(promotion),
                 Some(blob) => Ok(Some(blob)),
-                None => Err(promotion),
             };
         }
     }
@@ -2451,6 +2452,30 @@ mod tests {
         drop(reader);
         assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"latest");
         assert!(!next.exists());
+    }
+
+    #[test]
+    fn an_empty_pending_library_does_not_hide_the_busy_primary() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&next, b"").unwrap();
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+
+        let (blob, save_to, loaded_scoped) = load_cache(dir.path(), Some(dir.path().to_owned()), true);
+        assert_eq!(blob.bytes(), b"old");
+        assert!(save_to.is_none());
+        assert!(!loaded_scoped);
+        assert_eq!(std::fs::metadata(&next).unwrap().len(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
     }
 
     /// The bytes at `at` of the pattern the test below writes.
