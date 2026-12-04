@@ -401,7 +401,12 @@ static UNANSWERED: Unanswered = std::sync::Mutex::new(None);
 /// The line the player types for the question just printed, or `None` when `wait` ran out.
 /// Every question of the start asks here, so one given up on never takes the next one's answer.
 fn answer(wait: Option<std::time::Duration>) -> Option<String> {
-    answer_from(&UNANSWERED, wait, || {
+    answer_from(&UNANSWERED, wait, |typed_early| {
+        if typed_early {
+            use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE};
+            // SAFETY: the process's own input handle; one that is no console's only makes the call fail.
+            unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
+        }
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
         line
@@ -409,27 +414,28 @@ fn answer(wait: Option<std::time::Duration>) -> Option<String> {
 }
 
 /// [`answer`], with the place the unanswered read is kept and the way a line is read given.
+/// `read` is told whether to drop what is typed and not read yet.
 fn answer_from(
     kept: &Unanswered,
     wait: Option<std::time::Duration>,
-    read: impl FnOnce() -> String + Send + 'static,
+    read: impl FnOnce(bool) -> String + Send + 'static,
 ) -> Option<String> {
     use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
-    // A line that is already there was typed before this question was shown: not its answer.
-    let waiting = kept
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-        .filter(|rx| matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    // A line that is already there was typed before this question was shown: not its answer,
+    // and neither are the lines typed after it, which no read has taken yet.
+    let unanswered = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let early = unanswered.as_ref().map(|rx| rx.try_recv());
+    let typed_early = matches!(early, Some(Ok(_)));
+    let waiting = unanswered.filter(|_| matches!(early, Some(Err(TryRecvError::Empty))));
     let rx = match (waiting, wait) {
         (Some(rx), _) => rx,
-        (None, None) => return Some(read()),
+        (None, None) => return Some(read(typed_early)),
         (None, Some(_)) => {
             let (tx, rx) = channel();
             std::thread::Builder::new()
                 .name("console-answer".into())
                 .spawn(move || {
-                    let _ = tx.send(read());
+                    let _ = tx.send(read(typed_early));
                 })
                 .ok()?;
             rx
@@ -2838,20 +2844,24 @@ mod tests {
     use super::*;
 
     /// A question given up on leaves its read waiting. The next question gets that read's
-    /// line and starts no read of its own, and a line typed before a question is not its answer.
+    /// line and starts no read of its own. A line typed before a question is not its answer,
+    /// and the read that follows is told to drop what else was typed by then.
     #[test]
     fn a_question_given_up_on_does_not_take_the_next_answer() {
         use std::sync::mpsc::channel;
         use std::time::Duration;
         let kept = Unanswered::new(None);
         let (typed, console) = channel::<String>();
-        let first = answer_from(&kept, Some(Duration::from_millis(10)), move || console.recv().unwrap_or_default());
+        let first = answer_from(&kept, Some(Duration::from_millis(10)), move |typed_early| {
+            assert!(!typed_early);
+            console.recv().unwrap_or_default()
+        });
         assert_eq!(first, None);
         let typing = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             let _ = typed.send("n\n".into());
         });
-        let second = answer_from(&kept, None, || "a second read".into());
+        let second = answer_from(&kept, None, |_| "a second read".into());
         typing.join().unwrap();
         assert_eq!(second.as_deref(), Some("n\n"));
         assert!(kept.lock().unwrap().is_none());
@@ -2859,7 +2869,8 @@ mod tests {
         let (late, unanswered) = channel();
         late.send("typed too late\n".to_string()).unwrap();
         *kept.lock().unwrap() = Some(unanswered);
-        assert_eq!(answer_from(&kept, None, || "y\n".into()).as_deref(), Some("y\n"));
+        let third = answer_from(&kept, None, |typed_early| String::from(if typed_early { "y\n" } else { "kept the rest" }));
+        assert_eq!(third.as_deref(), Some("y\n"));
     }
 
     /// The ten newest logs are kept whatever name they were written under,
