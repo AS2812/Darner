@@ -3116,6 +3116,9 @@ impl Menu {
         let zipping = std::thread::Builder::new().name("darner-log-zip".to_owned()).spawn(move || {
             match crate::log_zip::make(&home, &titles, current.as_deref()) {
                 Ok((zip, names)) => {
+                    if names.is_empty() {
+                        tracing::warn!(zip = %zip.display(), "settings menu: the logs zip holds no log file");
+                    }
                     tracing::info!(zip = %zip.display(), files = ?names, "settings menu: logs zipped for a report");
                     crate::log_zip::show(&zip);
                 }

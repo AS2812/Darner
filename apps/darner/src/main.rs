@@ -931,6 +931,9 @@ fn zip_logs() -> Result<()> {
     for name in &names {
         println!("in the zip: {name}");
     }
+    if names.is_empty() {
+        println!("No log file is in the zip.");
+    }
     let size = std::fs::metadata(&zip).map_or(0, |m| m.len());
     println!("Logs zipped ({} KB): {}", size.div_ceil(1024), zip.display());
     println!("Attach this zip to your issue.");

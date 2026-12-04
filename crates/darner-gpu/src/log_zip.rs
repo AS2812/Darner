@@ -12,18 +12,20 @@
 //! - per title folder `<data>\<title id>`: `crashes.log`, and the newest
 //!   `*.crash.log` in its `temp`.
 //!
-//! Nothing else: no saves, settings, shaders or game files. A file over [`MOST`] is left
-//! out and named in `README.txt` in the zip. In the zipped copies the user's folder
-//! (`%USERPROFILE%`) is written as `%USERPROFILE%`, so the user name stays out of a public
-//! report (README.txt says so). The zip's name keeps clear of the words
+//! Nothing else: no saves, settings, shaders or game files. A file over [`MOST`] is cut to
+//! its last [`TAIL`] bytes (the end holds the crash) and `README.txt` in the zip says so. In
+//! the zipped copies the user's folder (`%USERPROFILE%`) is written as `%USERPROFILE%`, so
+//! the user name stays out of a public report (README.txt says so). The zip's name keeps clear of the words
 //! the issue tracker's spam check takes for a tool (`.github/workflows/spam.yml`).
 
 use crate::zip;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The largest log put in the zip; a bigger one is named in `README.txt` instead.
+/// The largest log put in the zip whole; a bigger one gets only its last [`TAIL`] bytes.
 pub const MOST: u64 = 200 << 20;
+/// How much of the end of a log over [`MOST`] goes in the zip (the crash is at the end).
+pub const TAIL: u64 = 64 << 20;
 /// Deflate's strongest level: logs are text, packed once and read once.
 const LEVEL: i32 = 9;
 
@@ -146,19 +148,29 @@ fn hide_profile(text: &[u8], profile: &str) -> Option<Vec<u8>> {
 
 /// Writes `files` (from [`pick`]) into a new zip in `reports`, named `name`, the user's
 /// folder `profile` hidden in the copies ([`hide_profile`]; the files on disk stay as they
-/// are). The zip.
-fn write(files: &[(String, PathBuf)], reports: &Path, name: &str, when: (u16, u16), profile: Option<&str>) -> io::Result<PathBuf> {
+/// are). A file over `most` bytes goes in as its last `tail` bytes, from the next line on,
+/// and `README.txt` says so. The zip and the names of the logs in it.
+fn write(files: &[(String, PathBuf)], reports: &Path, name: &str, when: (u16, u16), profile: Option<&str>, most: u64, tail: u64) -> io::Result<(PathBuf, Vec<String>)> {
     if files.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no logs found"));
     }
     let (mut entries, mut notes, mut hidden) = (Vec::new(), String::new(), false);
     for (inside, path) in files {
         let size = std::fs::metadata(path)?.len();
-        if size > MOST {
-            notes.push_str(&format!("{inside}: {} MB, over the {} MB a report zip takes; left out\r\n", size >> 20, MOST >> 20));
-            continue;
-        }
-        let mut data = std::fs::read(path)?;
+        let mut data = if size > most {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(path)?;
+            file.seek(SeekFrom::Start(size.saturating_sub(tail)))?;
+            let mut cut = Vec::new();
+            file.take(tail).read_to_end(&mut cut)?;
+            // Start on a whole line.
+            let from = cut.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+            cut.drain(..from);
+            notes.push_str(&format!("{inside}: {} MB, over the {} MB a report zip takes whole; only its last {} MB is here, from a whole line when it has one\r\n", size >> 20, most >> 20, tail >> 20));
+            cut
+        } else {
+            std::fs::read(path)?
+        };
         if let Some(less) = profile.and_then(|p| hide_profile(&data, p)) {
             data = less;
             hidden = true;
@@ -171,6 +183,7 @@ fn write(files: &[(String, PathBuf)], reports: &Path, name: &str, when: (u16, u1
     if !notes.is_empty() {
         entries.push(("README.txt".to_owned(), notes.into_bytes()));
     }
+    let written: Vec<String> = entries.iter().map(|(n, _)| n.clone()).filter(|n| n != "README.txt").collect();
     let bytes = zip::write_packed(&entries, when, LEVEL)?;
     std::fs::create_dir_all(reports)?;
     let to = reports.join(name);
@@ -178,7 +191,7 @@ fn write(files: &[(String, PathBuf)], reports: &Path, name: &str, when: (u16, u1
     let part = reports.join(format!("{name}.part"));
     std::fs::write(&part, bytes)?;
     std::fs::rename(&part, &to).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-    Ok(to)
+    Ok((to, written))
 }
 
 /// Zips the logs for a report into `<home>\reports` (see the module's notes). The zip and
@@ -188,8 +201,7 @@ pub fn make(home: &Path, titles: &[PathBuf], current: Option<&Path>) -> io::Resu
     let t = crate::save_share::now();
     let name = zip_name((t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond));
     let profile = std::env::var("USERPROFILE").ok();
-    let to = write(&files, &home.join("reports"), &name, crate::save_share::dos_now(), profile.as_deref())?;
-    Ok((to, files.into_iter().map(|(inside, _)| inside).collect()))
+    write(&files, &home.join("reports"), &name, crate::save_share::dos_now(), profile.as_deref(), MOST, TAIL)
 }
 
 /// Opens File Explorer on the folder of `zip`, with it picked.
@@ -264,17 +276,24 @@ mod tests {
     }
 
     #[test]
-    fn a_log_over_the_cap_is_named_instead_and_no_logs_is_an_error() {
+    fn a_log_over_the_cap_comes_as_its_tail_and_no_logs_is_an_error() {
         let dir = folder("cap");
         assert_eq!(make(&dir, &[], None).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let log: Vec<u8> = (0..400).flat_map(|i| format!("line {i:04}\n").into_bytes()).collect();
         let big = dir.join("logs/darner-play-big.log");
-        put(&big, b"x", 0);
-        std::fs::File::options().write(true).open(&big).unwrap().set_len(MOST + 1).unwrap();
-        let (zip, _) = make(&dir, &[], None).unwrap();
+        put(&big, &log, 0);
+        let files = pick(&dir, &[], None);
+        let (zip, names) = write(&files, &dir.join("reports"), "t.zip", (0, 0), None, 1000, 100).unwrap();
+        assert_eq!(names, ["darner-play-big.log"]);
         let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
-        assert_eq!(back.len(), 1);
-        assert_eq!(back[0].0, "README.txt");
-        assert!(String::from_utf8_lossy(&back[0].1).starts_with("darner-play-big.log: 200 MB"));
+        assert_eq!(back.len(), 2);
+        let (name, data) = &back[0];
+        assert_eq!(name, "darner-play-big.log");
+        // The end of the log, from a whole line, at most the tail.
+        assert!(log.ends_with(data) && data.len() <= 100 && data.starts_with(b"line "), "{}", String::from_utf8_lossy(data));
+        assert!(data.ends_with(b"line 0399\n"));
+        assert_eq!(back[1].0, "README.txt");
+        assert!(String::from_utf8_lossy(&back[1].1).starts_with("darner-play-big.log: "));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -299,7 +318,7 @@ mod tests {
         }
         let files = pick(&dir, std::slice::from_ref(&title), None);
         assert_eq!(files.len(), 3);
-        let zip = write(&files, &dir.join("reports"), "t.zip", (0, 0), Some(profile)).unwrap();
+        let (zip, _) = write(&files, &dir.join("reports"), "t.zip", (0, 0), Some(profile), MOST, TAIL).unwrap();
         let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
         assert_eq!(back.len(), 4);
         for (name, data) in &back[..3] {
