@@ -80,20 +80,29 @@ impl Stamps {
         }
     }
 
-    /// Whether the list on disk starts with our header (read each time: another process may
-    /// have replaced the list since).
-    fn ours(&self) -> bool {
-        let Ok(file) = std::fs::File::open(&self.path) else {
-            return false;
-        };
+    /// Opens the list once and checks its header through that same handle (read each time:
+    /// another process may have replaced the list since). `None` when it is missing or not
+    /// ours. A handle belongs to the file it opened, not to the name: if a newer generation
+    /// renames its list over the name after this check, our line still goes to the old file
+    /// (on NTFS, std's rename either fails on the open file or unlinks it while our handle
+    /// stays on it; see MoveFileEx / FILE_RENAME_INFO in the Win32 docs), never into the new list.
+    fn open_ours(&self) -> Option<std::fs::File> {
+        let mut file = OpenOptions::new().read(true).append(true).open(&self.path).ok()?;
         let mut first = String::new();
-        std::io::BufReader::new(file).read_line(&mut first).is_ok_and(|_| first.trim_end() == self.header)
+        std::io::BufReader::new(&mut file).read_line(&mut first).ok()?;
+        (first.trim_end() == self.header).then_some(file)
     }
 
     fn append(&self, line: &str) -> std::io::Result<()> {
-        if self.ours() {
+        self.append_with(line, || {})
+    }
+
+    /// `between` runs after the header check and before the write (a seam for the tests).
+    fn append_with(&self, line: &str, between: impl FnOnce()) -> std::io::Result<()> {
+        if let Some(mut file) = self.open_ours() {
+            between();
             // One write per line: a concurrent writer's lines do not interleave inside ours.
-            return OpenOptions::new().append(true).open(&self.path)?.write_all(line.as_bytes());
+            return file.write_all(line.as_bytes());
         }
         // Missing, or of another generation: the header and the first line in one write.
         let first = format!("{}\n{line}", self.header);
@@ -205,6 +214,27 @@ mod tests {
         // it replaces the list with its own, which the new generation then reads as empty.
         old.record(Path::new("c.pack"), 3, 3);
         assert!(!Stamps::open(dir.path(), "k", "200").is_done(Path::new("c.pack"), 3, 3));
+    }
+
+    #[test]
+    fn a_generation_change_between_the_check_and_the_append_adds_no_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Stamps::open(dir.path(), "k", "1");
+        old.record(Path::new("a.pack"), 1, 1);
+        let list = dir.path().join(file_for("k"));
+        let fresh = format!("{HEADER} k 2\n");
+        // A newer generation renames its list over ours right after our header check.
+        old.append_with("9 9 late.pack\n", || {
+            let tmp = dir.path().join("fresh.tmp");
+            std::fs::write(&tmp, &fresh).unwrap();
+            let _ = std::fs::rename(&tmp, &list);
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(&list).unwrap();
+        if text.starts_with(&fresh) {
+            assert_eq!(text, fresh, "the old writer's line landed in the new list");
+        }
+        assert!(!Stamps::open(dir.path(), "k", "2").is_done(Path::new("late.pack"), 9, 9));
     }
 
     #[test]
