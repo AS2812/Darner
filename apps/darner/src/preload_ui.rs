@@ -94,6 +94,10 @@ impl Progress {
 static PROGRESS: Mutex<Progress> = Mutex::new(Progress::NEW);
 /// The log file of this preload, for the window.
 static LOG_PATH: Mutex<String> = Mutex::new(String::new());
+/// The line that says the pipeline library was saved was seen (the preload's last step is done).
+static SAVED: AtomicBool = AtomicBool::new(false);
+/// `DARNER_PRELOAD_RESUME`: what the last preload left (the window says so), empty when nothing.
+static RESUME: Mutex<String> = Mutex::new(String::new());
 /// The preload's process ended by itself.
 static ENDED: AtomicBool = AtomicBool::new(false);
 /// 0: nothing chosen; 1: play now; 2: quit.
@@ -166,6 +170,36 @@ fn note(line: &str, p: &mut Progress) {
             at(if library { 3 } else { 2 }, done, total, p);
         }
     }
+}
+
+/// The line `warm::into_library` prints once the library is saved: `<made> of <all> in the pipeline library in <s> s`.
+fn saved_line(line: &str) -> bool {
+    line.split_once(" of ").is_some_and(|(n, rest)| {
+        n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() && rest.contains(" in the pipeline library in ")
+    })
+}
+
+/// Where the preload stands now, as the record `DARNER_PRELOAD_RESUME` keeps (`preload_resume`).
+pub(crate) fn partial() -> crate::preload_resume::Partial {
+    let p = progress();
+    crate::preload_resume::Partial {
+        step: p.step as u8,
+        done: p.done,
+        total: p.total,
+        finished: SAVED.load(Ordering::Relaxed),
+    }
+}
+
+/// What the window says of an earlier preload that stopped: "resuming: 63,000 pipelines left".
+pub(crate) fn set_resume(left: Option<crate::preload_resume::Left>) {
+    let text = match left {
+        Some(l) => tr_format(
+            if l.files { "preload.resume_files" } else { "preload.resume_pipelines" },
+            &[&grouped(l.count)],
+        ),
+        None => tr("preload.resume").to_owned(),
+    };
+    *RESUME.lock().unwrap_or_else(|e| e.into_inner()) = text;
 }
 
 /// `n` with a comma every three digits.
@@ -319,6 +353,7 @@ fn read_stderr(err: impl std::io::Read, mut file: Option<std::fs::File>, mut ech
 pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Progress::NEW;
     ENDED.store(false, Ordering::Relaxed);
+    SAVED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
     // Its own log, for a player to attach; the start's log is the title's.
     let log = log_path();
@@ -343,6 +378,9 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
                 if let Some(file) = file.as_mut() {
                     use std::io::Write;
                     let _ = writeln!(file, "{line}");
+                }
+                if saved_line(&line) {
+                    SAVED.store(true, Ordering::Relaxed);
                 }
                 note(&line, &mut PROGRESS.lock().unwrap_or_else(|e| e.into_inner()));
             }
@@ -491,9 +529,13 @@ mod window {
     /// `dc` is a device context the size of the client area.
     unsafe fn paint(dc: HDC, client: &RECT) {
         let p = progress();
-        let (step, count, activity) = lines(&p, Instant::now());
+        let (mut step, count, activity) = lines(&p, Instant::now());
         let hint = super::play_hint(&p, crate::warm::save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()).is_some());
         let log = super::LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let resume = super::RESUME.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !resume.is_empty() {
+            step = format!("{step}  -  {resume}");
+        }
         let hover = HOVER.load(Ordering::Relaxed);
         unsafe {
             fill(dc, client, BACK);
@@ -695,6 +737,14 @@ mod tests {
         assert_eq!(log.matches("Caused by:").count(), 1);
         assert_eq!(log.matches("INFO darner: hello").count(), 1);
         assert_eq!(log.matches("WARN x: y").count(), 0);
+    }
+
+    #[test]
+    fn only_the_librarys_last_line_says_it_was_saved() {
+        assert!(saved_line("5595 of 5595 in the pipeline library in 212 s"));
+        assert!(!saved_line("1000 of 5595 in the library, 12 s"));
+        assert!(!saved_line("3000 of 62500, 95 s"));
+        assert!(!saved_line("into the pipeline library: 5595 pipelines (loading and slow ones), 8 threads"));
     }
 
     #[test]
