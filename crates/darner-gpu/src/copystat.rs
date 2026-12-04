@@ -367,16 +367,21 @@ pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `DARNER_DIAG_SUBMIT_DELAY_US`, read once: microseconds [`submit_delay`]
-/// spins per frame (unset or 0: none). A causal test of whether CPU time on
-/// the submit thread moves the frame rate.
+/// `DARNER_DIAG_SUBMIT_DELAY_US`: microseconds [`submit_delay`] spins per
+/// frame (unset, 0 or not a number: none). A causal test of whether CPU time
+/// on the submit thread moves the frame rate. Numeric switches have no
+/// `toggled!`/`asked_for!` form; this is read through `hot` like the other
+/// values (the `DARNER_HOT_AB` file can change it while the title runs, else
+/// the environment, once).
 fn submit_delay_us() -> u64 {
-    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *US.get_or_init(|| {
-        let us = std::env::var("DARNER_DIAG_SUBMIT_DELAY_US")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+    const NAME: &str = "DARNER_DIAG_SUBMIT_DELAY_US";
+    let parse = |v: String| v.trim().parse::<u64>().ok();
+    if let Some(us) = crate::hot::over(NAME).and_then(parse) {
+        return us;
+    }
+    static ENV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let us = std::env::var(NAME).ok().and_then(parse).unwrap_or(0);
         if us > 0 {
             tracing::info!("diag: submit delay {us} us per frame");
         }
