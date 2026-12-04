@@ -339,7 +339,9 @@ pub(super) fn log(frames: f64) {
 
 /// Each place in other code than ours that first touched landed pages, the
 /// first time it is seen, and the places with the most touches since the
-/// start, ours and other code's apart.
+/// start, ours and other code's apart. "Other code" is any module but
+/// Darner's: the title's image (`darner-image-*.dll`), its DLLs, the C
+/// runtime when no caller was found; each place is named by its module.
 fn log_sites() {
     static SEEN: Mutex<BTreeSet<(usize, bool, usize)>> = Mutex::new(BTreeSet::new());
     let mut sites: Vec<((usize, bool, usize), (u64, usize))> =
@@ -363,7 +365,7 @@ fn log_sites() {
                 code = %place(code),
                 access = %access(write, via),
                 region = format_args!("{:#x}", mib * REGION),
-                "title code touched a page a landing put in, first time from here (DARNER_LAND_READS=1)"
+                "code other than ours touched a page a landing put in, first time from here (DARNER_LAND_READS=1)"
             );
         }
     }
