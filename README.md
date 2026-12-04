@@ -12,8 +12,21 @@ early development: one game runs so far, and compatibility with others varies.
 > or endorsed by Microsoft, by any game's developer or publisher, or by NVIDIA. See
 > [docs/asset-policy.md](docs/asset-policy.md).
 
-> **Reporting a problem?** Please attach **both** logs from the run that went
-> wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
+> **Reporting a problem?** Please attach the logs from the run that went
+> wrong. Without them we can only guess. The easy way is one zip:
+>
+> - **In the game**: F1, PAGE: TOOLS, then **ZIP LOGS FOR A BUG REPORT**.
+> - **After a crash**: in the folder with `darner.exe`, type `cmd` into File
+>   Explorer's address bar and press Enter, then run `darner.exe zip-logs`.
+>
+> Either way File Explorer opens on `darner-logs-<date>-<time>.zip` in
+> `%LOCALAPPDATA%\darner\reports\`: **attach that zip**. It holds the newest play
+> log and crash logs listed below, packed to about a tenth of their size, and
+> nothing else (no saves, settings or game files). The user folder in paths is
+> written as `%USERPROFILE%`; short `NAME~1` paths and the user name elsewhere in
+> the text are not replaced, so look through the logs before you post them.
+>
+> If that does not work, attach **both** logs by hand. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer for the default paths below. With `DARNER_HOME` set,
 > look for `logs` there. `darner.exe config` shows the active `data_dir` for crash logs.
 >
@@ -539,6 +552,7 @@ None of these change performance.
 | **EXPORT SAVE** | Copies your game save into the `Saves` folder next to the game, as a zip you can share. Your settings are never included. |
 | **IMPORT SAVE** | Loads a save from that `Saves` folder. |
 | **AUTO-DETECT: RUN AGAIN** | Picks settings for this PC again (from its video memory, card, memory and monitor) and saves them at once, then lists **UNDO** first, then each change, old -> new (amber: your own value was replaced), a one-line summary of what it found and BACK last. **UNDO** puts your old settings back, until you leave the list or close F1. Most changes apply at the next start (SAVE AND RESTART NOW). It runs only when you pick it, so no switch turns it on. While this row is picked, the note under the box says whether your settings are still as auto-detect set them. |
+| **ZIP LOGS FOR A BUG REPORT** | Zips the newest play log and crash logs into `%LOCALAPPDATA%\darner\reports` and opens File Explorer on the zip, to attach to an issue. No saves, settings or game files go in it. `darner.exe zip-logs` does the same outside the game. |
 
 These rows are on every page:
 
@@ -2032,7 +2046,8 @@ close" after 4-20 minutes.
 
 - **F1 menu**: saved as you change it, SAVE AND RESTART NOW, SAVE AND CLOSE
   GAME, a description line for each row, a "what limits fps" line, PRELOAD
-  SHADERS, CLEAR SHADER CACHE, RESET, EXPORT SAVE and IMPORT SAVE. Restarting
+  SHADERS, CLEAR SHADER CACHE, RESET, EXPORT SAVE, IMPORT SAVE and ZIP LOGS
+  FOR A BUG REPORT. Restarting
   from it keeps the options the game was started with.
 - **F3 stats panel**: frame rate and frame time, frames shown with frame
   generation, GPU time, draws, RAM, VRAM, CPU use, free memory and two-minute

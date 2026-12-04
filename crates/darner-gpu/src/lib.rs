@@ -270,10 +270,12 @@ mod residency;
 #[cfg(windows)]
 mod ramtrim;
 mod fetchmem;
+pub mod log_zip;
 mod memguard;
 mod compilemem;
 pub mod resource;
 pub mod save_share;
+mod zip;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
