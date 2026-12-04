@@ -161,13 +161,20 @@ fn installed(families: &[&str]) -> (Vec<u16>, bool) {
     // test; every name is a terminated string that outlives its call.
     let found = unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return (wide(families[0]), false);
+        }
         let found = families.iter().copied().find(|family| {
             let asked = wide(family);
             let font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, 0, 0, asked.as_ptr());
-            if dc.is_null() || font.is_null() {
+            if font.is_null() {
                 return false;
             }
             let old = SelectObject(dc, font);
+            if old.is_null() {
+                DeleteObject(font);
+                return false;
+            }
             let mut got = [0u16; 64];
             let len = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr());
             SelectObject(dc, old);
@@ -176,9 +183,7 @@ fn installed(families: &[&str]) -> (Vec<u16>, bool) {
             let got = String::from_utf16_lossy(&got[..len]);
             got.trim_end_matches('\0').eq_ignore_ascii_case(family)
         });
-        if !dc.is_null() {
-            DeleteDC(dc);
-        }
+        DeleteDC(dc);
         found
     };
     let stand_in = found.is_some_and(|family| family != families[0]);
