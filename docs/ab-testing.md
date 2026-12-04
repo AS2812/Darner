@@ -63,6 +63,15 @@ one row per rendered frame (generated frames are not rows), and the file must
 not exist yet. Take the 99th percentile of the individual `frame_ms` values
 over your window; the 1 % low is `1000 / p99` (not the average of the slowest
 1 %). Average fps is as above.
+Before comparing two CSVs, check each is complete over the window: the writer
+drops rows when it falls behind (`rows_lost`, a gap in `host_row`), and the
+last quarter of a second may be missing when the title exits. Compare A and B
+over the same interval, covered by both files: count only frame intervals with
+both ends inside it, check `host_row` has no gap (a dropped row inside the
+window) and that the last timestamp reaches the window's end (a cut-off tail
+leaves `host_row` consecutive, so only the timestamp shows it). If a capture
+ends early, say the comparison is incomplete or use the shorter window for
+both runs.
 The file has about 100 columns, documented at the top of
 `crates/darner-gpu/src/bench.rs`. The few that matter here: `elapsed_ms`
 (cut a window by it), `frame_ms`, `prep_ms` (the layer's preparing) against
