@@ -2287,6 +2287,41 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     mark_path(home, program).filter(|mark| !mark.is_file())
 }
 
+/// `DARNER_WARM_SHARED=1` in this start's settings: the preload's marks leave the program
+/// out (see `warm::run`, "Warm once per translator"). Settings only: `prepare` clears every
+/// `DARNER_*` variable of the environment and sets these, so `warm::shared_on` (environment)
+/// reads the same value afterwards; an environment value not in the settings is cleared.
+fn shared_marks(s: &BTreeMap<String, String>) -> bool {
+    s.get("DARNER_WARM_SHARED").is_some_and(|v| v == "1")
+}
+
+/// The file that says a preload finished for this translator, card and driver,
+/// whatever darner.exe made it: `<home>\warmed\shared-<hash>`. `None`: no translator id.
+fn shared_mark(home: &Path) -> Option<PathBuf> {
+    let id = darner_hle::modules::d3d12x::shader_translator_id()?;
+    let card = darner_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    Some(shared_mark_in(home, &id, &card, darner_shader::emit::host::adapter_driver()))
+}
+
+fn shared_mark_in(home: &Path, translator: &str, card: &str, driver: i64) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    h.update(b"shared-library");
+    h.update(translator.as_bytes());
+    h.update(&[0]);
+    h.update(card.as_bytes());
+    h.update(&driver.to_le_bytes());
+    home.join("warmed").join(format!("shared-{}", &h.finalize().to_hex().as_str()[..16]))
+}
+
+/// The mark the window waits for: the content mark (`by_content`) when there is
+/// one and it is not there yet, else this exe's ([`warmup_mark`]).
+fn window_mark(home: &Path, program: &Path, by_content: Option<&Path>) -> Option<PathBuf> {
+    match by_content {
+        Some(mark) => (!mark.is_file()).then(|| mark.to_path_buf()),
+        None => warmup_mark(home, program),
+    }
+}
+
 /// This process was started again by an earlier one (F1's restart, or the title's own).
 fn relaunched() -> bool {
     std::env::var_os("DARNER_MENU_PLAY").is_some() || std::env::var_os("DARNER_RELAUNCHED_FROM").is_some()
@@ -2575,8 +2610,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // `--set DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a
     // restart (F1's, or the title's own): the start before it already asked.
     let first_start = s.get("DARNER_FIRST_START_PRELOAD").is_none_or(|v| v != "0") && !relaunched();
-    let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
-    let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
+    // `DARNER_WARM_SHARED=1`: the preload's "done" mark is by content (translator, card, driver), not by
+    // this exe's bytes: the pipelines are in the host library, which any build of the same translator reads.
+    let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
+    let warmup_mark = if restart || named_cache || !first_start { None } else { window_mark(&home, &program, by_content.as_deref()) };
+    let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
     if warmup_mark.is_some() {
         println!("{}", tr("play.preload.incomplete"));
         println!("{}", tr("play.preload.skip_hint"));
@@ -3031,6 +3069,47 @@ mod tests {
         finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
         assert!(mark.is_file());
         assert!(warmup_mark(dir.path(), &program).is_none());
+    }
+
+    #[test]
+    fn shared_preload_mark_is_by_content_not_by_exe() {
+        let home = Path::new("h");
+        let a = shared_mark_in(home, "t1", "card", 7);
+        assert_eq!(a, shared_mark_in(home, "t1", "card", 7));
+        assert_ne!(a, shared_mark_in(home, "t2", "card", 7), "translator");
+        assert_ne!(a, shared_mark_in(home, "t1", "card2", 7), "card");
+        assert_ne!(a, shared_mark_in(home, "t1", "card", 8), "driver");
+        assert!(a.starts_with("h/warmed") || a.starts_with(r"h\warmed"));
+    }
+
+    #[test]
+    fn two_exes_share_the_window_mark_only_when_asked() {
+        use std::os::windows::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.exe"), dir.path().join("two.exe"));
+        std::fs::write(&one, b"build one").unwrap();
+        std::fs::write(&two, b"build two").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+        // Off: each exe has its own mark.
+        assert_ne!(window_mark(dir.path(), &one, None), window_mark(dir.path(), &two, None));
+        // On: both wait for the same mark; once one preload wrote it, neither opens the window.
+        assert_eq!(window_mark(dir.path(), &one, Some(&shared)), Some(shared.clone()));
+        assert_eq!(window_mark(dir.path(), &two, Some(&shared)), Some(shared.clone()));
+        finish_preload(Ok(std::process::ExitStatus::from_raw(0)), Some(&shared), 0.0);
+        assert!(window_mark(dir.path(), &one, Some(&shared)).is_none());
+        assert!(window_mark(dir.path(), &two, Some(&shared)).is_none());
+        // Off again: the exe's own mark is still missing.
+        assert!(window_mark(dir.path(), &two, None).is_some());
+    }
+
+    #[test]
+    fn shared_marks_follow_the_setting() {
+        let on = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "1".to_owned())]);
+        let off = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "0".to_owned())]);
+        assert!(shared_marks(&on));
+        assert!(!shared_marks(&off));
+        // Not in the settings: the environment's value is cleared by `prepare`, so it counts for nothing.
+        assert!(!shared_marks(&BTreeMap::new()));
     }
 
     /// The default bindings are written where there is no file, and a file that is there is
