@@ -110,7 +110,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 59] = [
+const KEYED: [&str; 60] = [
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
     "DARNER_VIEW_START_REMAINDER",
@@ -168,6 +168,7 @@ const KEYED: [&str; 59] = [
     "DARNER_LDS_BATCH",
     "DARNER_PAIR_FIRST",
     "DARNER_LEGACY_FINITE",
+    "DARNER_LEGACY_MIN",
     "DARNER_MOVREL_WATERFALL",
     "DARNER_LICM_CBUF",
 ];
