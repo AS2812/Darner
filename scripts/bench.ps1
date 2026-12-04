@@ -292,12 +292,14 @@ function Get-WindowFrameTimes($batches, [datetime]$worldAt, [datetime]$from, [da
     for ($i = 1; $i -lt $batches.Count; $i++) {
         $batch = $batches[$i]
         $previous = $batches[$i - 1].at
+        # A disjoint tail cannot affect this window. Keep scanning in case a later stamp crosses back.
+        if ($previous -gt $to -and $batch.at -gt $to) { continue }
         $span = ($batch.at - $previous).TotalMilliseconds
         if ($span -le 0) {
             $notes.Add('frame percentiles unavailable: frame-log timestamps went backwards or repeated')
             return
         }
-        if ($batch.at -lt $worldAt -or $previous -gt $to) { continue }
+        if ($batch.at -lt $worldAt) { continue }
         # The producer prints its monotonic batch duration to 0.1 s. A missing report or
         # a change of wall clock can put its frame times in a different window.
         # Allow 50 ms for rounding and 1 ms for printing. If the clocks disagree during

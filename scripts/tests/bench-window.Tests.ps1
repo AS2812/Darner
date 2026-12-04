@@ -31,6 +31,27 @@ Describe 'Per-frame percentiles in the requested benchmark window' {
         ($result.notes -join ' ') | Should Match 'boundary intervals'
     }
 
+    It 'keeps the window when a later batch repeats or goes backwards beyond its end' {
+        foreach ($tail in '20', '15', '12') {
+            $lines = $log + ($batch -f '15', 50, $plain) + ($batch -f $tail, 50, $plain)
+            Set-Content -LiteralPath (Join-Path $TestDrive 'darner.log') -Value $lines
+            & $bench -From $TestDrive -Warmup 6 -Seconds 2 6>$null
+            $result = Get-Content -Raw (Join-Path $TestDrive 'summary.json') | ConvertFrom-Json
+            $result.frames | Should Be 17
+            $result.p99_ms | Should Be 100
+        }
+    }
+
+    It 'withholds the percentile if a later timestamp crosses back into the window' {
+        $lines = $log + ($batch -f '15', 50, $plain) + ($batch -f '15', 50, $plain) + ($batch -f '07', 50, $plain)
+        Set-Content -LiteralPath (Join-Path $TestDrive 'darner.log') -Value $lines
+        & $bench -From $TestDrive -Warmup 6 -Seconds 2 6>$null
+        $result = Get-Content -Raw (Join-Path $TestDrive 'summary.json') | ConvertFrom-Json
+        $result.frames | Should Be 0
+        $result.p99_ms | Should BeNullOrEmpty
+        ($result.notes -join ' ') | Should Match 'timestamps went backwards or repeated'
+    }
+
     It 'withholds the percentile when the batch reports lost intervals' {
         $log[-1] = $log[-1].Replace('0 not kept', '1 not kept')
         Set-Content -LiteralPath (Join-Path $TestDrive 'darner.log') -Value $log
