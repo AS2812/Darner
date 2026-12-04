@@ -37,6 +37,20 @@
           "sha256": "e99924b159925d6c61676a056c018a64cca6b74a3d08da768a59607f31966332"
         }
       ]
+    },
+    {
+      "tag": "v2026.12.03.02",
+      "name": "Darner v2026.12.03.02",
+      "body": "# Darner v2026.12.03.02\n\nPut `darner.exe` where the old one was, next to `game_scarlett_master.exe` in your own game dump's folder, and start it. Your settings, saves and shader cache stay as they are. The first start of a new build compiles its shaders again, so expect stutter at first, or use PRELOAD SHADERS in F1.\n\n**Feedback and known issues: discussion #197**\n\n## Fixed\n\n- **AMD cards: crash inside AMD's shader compiler (amdxc64) about a minute into loading.** The pipeline the compiler crashed on (the breakable glass's alpha prepass) is now left out on AMD cards. If it still crashes for you, please send the log.\n- **Preload taking far longer than it should** (80 minutes instead of 10, #188): a pipeline library written by an older build is no longer loaded. The run starts a fresh one. This also covers older library files at the cache root (by tyr0nsur, #192). `DARNER_LIBRARY_KEEP_OLD=1` keeps the old one.\n- **Glowing dust and particles indoors** (by hingeowl, #94; `DARNER_AMBIENT_ALPHA=0` for the old look).\n- **Missing textures or wrong materials where shader resource records cross a page boundary** (by Remorce, #163).\n- **FSR 4 frame generation on AMD** made no frames at relay stage 0; it now runs (by dutchmega, #139). AUTO and FSR 3 frame generation use FSR 4 on AMD cards that have it. FSR 4 frame generation works with HDR10 output (by dutchmega, #113).\n- **Alt+Enter** out of borderless no longer hides the window (#136).\n- **HDR** on a card with no display of its own finds the display on another card (#129).\n- **Hardware ray tracing:** fewer wasted reads of its structures (by f41, #23; by MesoPlz, #115) and faster page-mapping copies (by f41, #92); RayQuery marks written in the right place (by Peter Großmann, #105).\n- **Smaller video memory use on NVIDIA:** small textures use 4 KiB steps by default on NVIDIA graphics cards (#151; 1.5 GB less on a 5070 Ti at its limit, same fps).\n- **Lists that finish uploading early** keep their pending refreshes (by tyr0nsur, #104).\n- **A Smart App Control refusal** now says so instead of failing silently. Leftover CPU mirror files after a PC reset are removed at the next start (by Richard, #101).\n- **Running under Wine** without d3dcompiler_47 (by jensmonne, #133). The rig launcher no longer waits on a question it never showed (by 1rascen, #132).\n- **Logs:** a message NVIDIA's Streamline repeats is logged once and then every 1000th time (#111). The log says when the driver refuses to store pipelines, and why the mouse capture changes (#189).\n\n## New\n\n- **NVIDIA Reflex** on its own, without frame generation: F1, `DARNER_REFLEX=off|on|boost` (by davetheshrew, #159).\n- **`darner nv-profile`:** raises NVIDIA's shader heap to 1 or 2 GiB in a driver profile of its own. With ray tracing on, a full 512 MiB heap is the main cause of lost devices (0x887A0005). Run `darner nv-profile` once and approve the administrator prompt. `--status` shows what applies, and `--remove` takes it out again.\n- **F1 menu redesign** with tabs, a description panel and switches (by AportGTA, #91).\n- **F1 SKIP INTRO VIDEOS** (DISPLAY AND INFO). The build name is shown in the F1 footer.\n- **FPS line** follows SEE-THROUGH, with a 100% option (by cadfan, #176). **FPS AND STATS POSITION** also offers the bottom corners.\n- **F1 Series S RESOLUTION** shows the DLSS mode and its target size at 1440p and 4K output (#22).\n- **F3** shows AMD's FSR upscaler and frame generation versions (by Robbie Groenewoudt, #112). The memory line shows the PC's commit charge (by Biono, #131). GPU scheduling is read from Windows itself (by iBooM72, #117).\n- Six shader translator improvements on by default (by cafe, #76).\n- Under test, off by default: `DARNER_PRELOAD_SAVE_EVERY` (saves the library during a preload, by Jesper-A, #147) and `DARNER_WARM_CAPTURE_STDERR=1` (by ALeCs1080, #125). The preload prints its progress line before each file is read (by Jesper-A, #184).\n\n## Known issues\n\n- Heavy scenes can drop lower than on v2026.12.02.02. This is being looked into.\n- Ray tracing can end with a lost device (0x887A0005) on NVIDIA cards; `darner nv-profile` (above) helps. Otherwise set RAY TRACING to OFF.\n- Some PCs report \"device hung\" (0x887A0006); please send the log.\n- Trees can still flicker for a single frame now and then.\n- Smoke, blood and water can show as coloured squares on some PCs.\n- PC memory use is still high.\n\n## What to tell us\n\n- Your graphics card and its video memory, your RAM, Windows version, resolution, frame generation (DLSS / FSR / off) and TEXTURE QUALITY setting.\n- Better, worse or the same as the last release.\n- Anything that looks wrong, in words, with the time it happened. Please do not post game files, copyrighted footage, or links to either.\n- Any crash, with the newest file from `%LOCALAPPDATA%\\darner\\logs` attached (drag the file into the box; please don't paste the text).\n\n## File\n\n`darner.exe`, SHA-256 `907ce3eacef1598ffe90f0634e7bae85832a5193a38dc83abc8b79356eaed973`\n",
+      "prerelease": false,
+      "published": "2026-12-04T03:39:15Z",
+      "assets": [
+        {
+          "name": "darner.exe",
+          "size": 21150720,
+          "sha256": "907ce3eacef1598ffe90f0634e7bae85832a5193a38dc83abc8b79356eaed973"
+        }
+      ]
     }
   ],
   "refs": [
@@ -47,6 +61,7 @@
     "refs/tags/v2026.12.02.01-playtest",
     "refs/tags/v2026.12.02.02",
     "refs/tags/v2026.12.02.02-playtest",
-    "refs/tags/v2026.12.03.01"
+    "refs/tags/v2026.12.03.01",
+    "refs/tags/v2026.12.03.02"
   ]
 }
