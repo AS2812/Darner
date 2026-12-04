@@ -109,7 +109,7 @@ bindings file keeps the gamepad pictures.
   SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
   folder beside `darner.exe`. `darner.exe get-d3d12` does the same by hand,
   `Get-D3D12.cmd` does it for a build of your own (into `target\release\D3D12`),
-  and `scripts\play-nvidia.ps1` (and `PLAY_FRAMEGEN.cmd`)
+  and `scripts\build-darner.ps1` (and `PLAY_FRAMEGEN.cmd`)
   runs it when that folder is missing and no device runs shader model 6.6.
   The file is checked against Microsoft's signature and the tested SHA-256.
   Windows 11 keeps using its own runtime. A `D3D12` folder that is already
@@ -151,7 +151,7 @@ bindings file keeps the gamepad pictures.
   checked against the SHA-256 its author published) into
   `%LOCALAPPDATA%\darner\mfg-unlocker`, and every start loads it. Nothing is
   renamed or copied. The script launcher loads it too
-  (`scripts\play-nvidia.ps1`, and Steam through it): before, only
+  (`scripts\build-darner.ps1`, and Steam through it): before, only
   `darner play` did, so a start from the script carried the switch and no mod.
   What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
   GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
@@ -278,11 +278,15 @@ with "Desktop development with C++", then in PowerShell:
 git clone https://git.gtahub.st/TrustNo1/Darner
 cd Darner
 .\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
-first start builds the layer, which takes a few minutes.
+first start builds the layer, which takes a few minutes. Every start runs
+`cargo build` first, so after a `git pull` or a change of branch you play
+the code you have: cargo rebuilds only what changed, and with nothing
+changed it takes about a second. If the build fails, the script stops and
+does not start the previous `darner.exe`.
 
 **Fast and release builds**
 
@@ -308,19 +312,35 @@ the end, which takes about 11 minutes on a 48-thread PC, most of it required
 after any change.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build release
+powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build release
 ```
 
 | Build | Command | Where it goes | Use it for |
 |---|---|---|---|
 | fast (the script's default) | `cargo build --locked --profile fast -p darner` | `target\fast\darner.exe` | playing, development, testing |
 | release | `cargo build --release --locked -p darner` | `target\release\darner.exe` | the fully optimised game, frame rates, performance reports |
+| fullrelease | `scripts\pgo.ps1` (instrument, a recorded run, then use) | `target\pgo\release\darner.exe` | release with profile-guided optimisation |
 
-The two are kept apart, so switching does not throw the other away, and
-they share the shader cache. The script builds only when that build's
-`darner.exe` is missing: after a `git pull` or a change of branch, run the
-build's `cargo` command above (or delete its `darner.exe`) before starting.
+The builds are kept apart, so switching does not throw another away, and
+they share the shader cache. The script runs the build's command at every
+start, so it is never out of date.
 `PLAY_FRAMEGEN.cmd` and `PLAY_FACES_FIX.cmd` still use the release build.
+
+`-Build fullrelease` is the release build laid out by how the game actually
+runs (profile-guided optimisation, `scripts\pgo.ps1`). It takes two starts:
+
+1. The first builds an instrumented exe (as long as a release build) and
+   plays it. It runs much slower while it counts which code runs. Play as
+   usual: the game closes by itself 300 seconds after the world is first
+   drawn and writes the profile (`-More DARNER_EXIT_AFTER_WORLD_S=600` for a
+   longer run). Closing the window yourself records nothing, and the next
+   start is this step again.
+2. The next start builds the optimised exe from that profile, which takes 45
+   to 70 minutes on one core, then plays. Later starts rebuild only after a
+   change, but any change in the code costs that build again.
+
+The profile stays usable after small code changes, not after large ones:
+delete `target\pgo-data` to record a new one at the next start.
 
 **Starting it through Steam (controller support)**
 
@@ -2095,7 +2115,7 @@ close" after 4-20 minutes.
   signatures, and the game still runs if you say no. Their licences don't let
   a repository carry them. `Get-NVIDIA-DLSS.cmd` does the same for a build of
   your own.
-- **For builds from source**: `scripts\play-nvidia.ps1` starts with the same
+- **For builds from source**: `scripts\build-darner.ps1` starts with the same
   shader settings as `darner.exe`, so a
   preloaded cache is used. For Steam, add `darner.exe` with
   `play "<path to game_scarlett_master.exe>"` as launch options.
@@ -2242,11 +2262,13 @@ cd Darner
 copy darner.example.toml darner.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 .\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
-scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 The first start builds the layer (a few minutes): the fast build, unless you
-add `-Build release` (see *Fast and release builds* near the top).
+add `-Build release` or `-Build fullrelease` (see *Fast and release builds*
+near the top). Every start runs `cargo build` first, which rebuilds only
+what changed.
 `Get-D3D12.cmd` puts its runtime beside the release build; for the fast one
 the script fetches it itself when Windows needs it. `Get-NVIDIA-DLSS.cmd` gets
 NVIDIA's files from
@@ -2256,7 +2278,7 @@ are saved beside them; this repository does not carry them and may not. Nothing
 is downloaded unless you run that file; `DARNER_STREAMLINE_DIR` names another
 folder if you have the Streamline SDK already.
 
-`scripts\play-nvidia.ps1` is the launcher for a build of your own; its options:
+`scripts\build-darner.ps1` is the launcher for a build of your own; its options:
 
 | Option | What |
 |---|---|
@@ -2272,6 +2294,7 @@ folder if you have the Streamline SDK already.
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\darner\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-Build release` | the fully optimised build in `target\release` (about 11 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
+| `-Build fullrelease` | the release build with profile-guided optimisation, in `target\pgo`: the first start records a profile with an instrumented build, the next builds with it (45 to 70 minutes; see *Fast and release builds*) |
 | `-More @{DARNER_X='1'}`, `-More DARNER_X=1` | add or override any switch (the second form where a hashtable cannot be written: PLAY_FRAMEGEN.cmd) |
 
 The script reads F1 settings from `darner-settings.txt` in `DARNER_HOME`

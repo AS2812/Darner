@@ -1,21 +1,21 @@
 # Starts your own copy of the title on Darner with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
-#   .\scripts\play-nvidia.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
-#   .\scripts\play-nvidia.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
-#   .\scripts\play-nvidia.ps1 -Exe ... -Dlss balanced -FrameGen
-#   .\scripts\play-nvidia.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
-#   .\scripts\play-nvidia.ps1 -Exe ... -Build release       the fully optimised build (more than 10 min to build; for performance tests)
-#   .\scripts\play-nvidia.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
-#   .\scripts\play-nvidia.ps1 -Exe ... -FrameGen -ForceMfg   3x DLSS frame generation on an RTX 40 through MFG Unlocker (a mod)
-#   .\scripts\play-nvidia.ps1 -Exe ... -FgType fsr4 -FrameGen   AMD FSR 4 upscaling (quality) and FSR 4 frame generation (experimental)
-#   .\scripts\play-nvidia.ps1 -Exe ... -WarmUsed            warm pipelines seen in earlier runs, then exit
-#   .\scripts\play-nvidia.ps1 -Exe ... -More @{DARNER_AMBIENT_SPECULAR='0'}   add or override switches
-#   .\scripts\play-nvidia.ps1 -Exe ... -Preload             every shader and pipeline made first, with a progress
+#   .\scripts\build-darner.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+#   .\scripts\build-darner.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
+#   .\scripts\build-darner.ps1 -Exe ... -Dlss balanced -FrameGen
+#   .\scripts\build-darner.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
+#   .\scripts\build-darner.ps1 -Exe ... -Build release       the fully optimised build (more than 10 min to build; for performance tests)
+#   .\scripts\build-darner.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
+#   .\scripts\build-darner.ps1 -Exe ... -FrameGen -ForceMfg   3x DLSS frame generation on an RTX 40 through MFG Unlocker (a mod)
+#   .\scripts\build-darner.ps1 -Exe ... -FgType fsr4 -FrameGen   AMD FSR 4 upscaling (quality) and FSR 4 frame generation (experimental)
+#   .\scripts\build-darner.ps1 -Exe ... -WarmUsed            warm pipelines seen in earlier runs, then exit
+#   .\scripts\build-darner.ps1 -Exe ... -More @{DARNER_AMBIENT_SPECULAR='0'}   add or override switches
+#   .\scripts\build-darner.ps1 -Exe ... -Preload             every shader and pipeline made first, with a progress
 #                                                             window over the title's splash screen (-Splash <file or
 #                                                             URL> for another picture, -NoPreloadWindow for none)
-#   .\scripts\play-nvidia.ps1 -Exe ... -Dlss off -NoMenu    as asked here, whatever the F1 menu saved (measuring runs)
-#   .\scripts\play-nvidia.ps1 -Exe ... -More DARNER_AMBIENT_SPECULAR=0     the same where a hashtable
+#   .\scripts\build-darner.ps1 -Exe ... -Dlss off -NoMenu    as asked here, whatever the F1 menu saved (measuring runs)
+#   .\scripts\build-darner.ps1 -Exe ... -More DARNER_AMBIENT_SPECULAR=0     the same where a hashtable
 #       cannot be written (Steam's launch options); several pairs, comma-separated, in one -More
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
@@ -27,8 +27,10 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     # fast (the default): the fast build in target\fast, roughly 3 minutes from an empty build, but not optimised
-    # as one unit; release: the fully optimised one, more than 10 minutes to build, for performance tests.
-    [ValidateSet('diag', 'fast', 'release')][string]$Build = 'fast',
+    # as one unit; release: the fully optimised one, more than 10 minutes to build, for performance tests;
+    # fullrelease: release with profile-guided optimisation (scripts\pgo.ps1) in target\pgo, made over two
+    # starts: the first plays an instrumented build that records the profile, the next builds with it.
+    [ValidateSet('diag', 'fast', 'release', 'fullrelease')][string]$Build = 'fast',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
@@ -376,18 +378,47 @@ $settings.DARNER_MENU_CWD = $PWD.ProviderPath
 $settings.DARNER_MENU_ARGS = "-Exe `$env:DARNER_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
-$darner = Join-Path $repo "target\$Build\darner.exe"
-if (-not (Test-Path $darner)) {
-    # Not built yet: built here, once.
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host ((Get-DarnerText 'launcher.build.rust_missing') -f $darner); exit 1 }
+# fullrelease has a folder of its own: its builds use other compiler flags (pgo.ps1's RUSTFLAGS), and in
+# target\release each -Build release and fullrelease start would rebuild everything the other made.
+$darner = Join-Path $repo $(if ($Build -eq 'fullrelease') { 'target\pgo\release\darner.exe' } else { "target\$Build\darner.exe" })
+$pgoTraining = $false
+if (Get-Command cargo -ErrorAction SilentlyContinue) {
+    # cargo runs at every start, not only when darner.exe is missing: built once, the exe went on starting
+    # after a git pull, and the game played was not the checkout's. Cargo rebuilds only what changed; with
+    # nothing changed it compiles and links nothing (0.35 s for the release build, 2026-12-03).
     Write-Host (Get-DarnerText 'launcher.build.building')
     Push-Location $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p darner --features diagnostics }
         elseif ($Build -eq 'fast') { cargo build --locked --profile fast -p darner }
-        else { cargo build --release --locked -p darner }
+        elseif ($Build -eq 'release') { cargo build --release --locked -p darner }
+        else {
+            # A profile recorded (pgo.ps1 keeps its *.profraw until the next instrument): built with it. None
+            # yet: the instrumented build, and this start records the profile (below).
+            $pgo = Join-Path $PSScriptRoot 'pgo.ps1'
+            $pgoTarget = Join-Path $repo 'target\pgo'
+            if (Get-ChildItem (Join-Path $repo 'target\pgo-data') -Filter '*.profraw' -ErrorAction SilentlyContinue) {
+                & $pgo use -TargetDir $pgoTarget
+            } else {
+                & $pgo instrument -TargetDir $pgoTarget
+                $pgoTraining = $true
+            }
+            $global:LASTEXITCODE = 0   # pgo.ps1 throws when a step fails
+        }
+    } catch {
+        Write-Host "$_"; $global:LASTEXITCODE = 1
     } finally { Pop-Location }
+    # A failed build leaves the last darner.exe in place: started anyway, it would play the old code.
+    if ($LASTEXITCODE -ne 0) { Write-Host ((Get-DarnerText 'launcher.build.failed') -f $darner); exit 1 }
     if (-not (Test-Path $darner)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $darner); exit 1 }
+} elseif (-not (Test-Path $darner)) {
+    Write-Host ((Get-DarnerText 'launcher.build.rust_missing') -f $darner); exit 1
+}
+if ($pgoTraining) {
+    # The instrumented exe writes its profile only when DARNER_EXIT_AFTER_WORLD_S ends it (pgo.ps1), so this
+    # start sets it unless -More or the F1 menu gave one; closing the window records nothing.
+    if (-not $asked.ContainsKey('DARNER_EXIT_AFTER_WORLD_S')) { $settings.DARNER_EXIT_AFTER_WORLD_S = '300' }
+    Write-Host ((Get-DarnerText 'launcher.build.pgo_training') -f $settings.DARNER_EXIT_AFTER_WORLD_S) -ForegroundColor Yellow
 }
 if ($Build -eq 'fast') {
     # Said at every start, so a frame rate or a report from this build is not taken for a release build's.
@@ -437,7 +468,7 @@ $settings.DARNER_MENU_EXE = $Exe
 # PowerShell session set $env:NVIDIA_ADA_MFG='1' and $env:NVIDIA_FRAMEGEN_X='4',
 # then run .\PLAY_FRAMEGEN.cmd 3. The multiplier override accepts 2 through 6.
 if ($env:NVIDIA_ADA_MFG -eq '1') {
-    $hostDir = Join-Path $repo "target\$Build\ada-mfg"
+    $hostDir = Join-Path (Split-Path -Parent $darner) 'ada-mfg'
     foreach ($file in 'dxgi.dll', 'renodx-mfgunlock.addon64') {
         if (-not (Test-Path -LiteralPath (Join-Path $hostDir $file) -PathType Leaf)) {
             throw ((Get-DarnerText 'launcher.sdk.ada_host_file_missing') -f $file, $hostDir)
