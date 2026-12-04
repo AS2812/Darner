@@ -157,7 +157,7 @@ pub fn init(default_level: &str) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(e) => {
-                    eprintln!("DARNER_LOG_FILE: no log file ({e}); this run logs to this window only");
+                    let _ = writeln!(std::io::stderr().lock(), "DARNER_LOG_FILE: no log file ({e}); this run logs to this window only");
                     return None;
                 }
             }
