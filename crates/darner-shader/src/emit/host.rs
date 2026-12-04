@@ -202,6 +202,24 @@ struct Kept(Option<ID3D12Device>);
 unsafe impl Send for Kept {}
 static KEPT: [std::sync::Mutex<Kept>; 2] = [const { std::sync::Mutex::new(Kept(None)) }; 2];
 
+/// Enable the debug layer before either adapter path creates a device.
+fn enable_debug_layer() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if std::env::var_os("DARNER_D3D12_DEBUG").is_some_and(|v| v != "0") {
+            let mut debug: Option<ID3D12Debug> = None;
+            // SAFETY: the interface output is valid, and this runs before device creation.
+            unsafe {
+                if D3D12GetDebugInterface(&mut debug).is_ok()
+                    && let Some(debug) = debug
+                {
+                    debug.EnableDebugLayer();
+                }
+            }
+        }
+    });
+}
+
 impl Host {
     /// The card `hardware_adapter` takes (else the default adapter), or WARP
     /// with `warp` (or `DARNER_WARP=1`).
@@ -219,19 +237,9 @@ impl Host {
     }
 
     fn make(warp: bool) -> Result<Self, String> {
+        enable_debug_layer();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `DARNER_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            // (`0` is off, as where the runtime reads it.)
-            if std::env::var_os("DARNER_D3D12_DEBUG").is_some_and(|v| v != "0") {
-                let mut debug: Option<ID3D12Debug> = None;
-                if D3D12GetDebugInterface(&mut debug).is_ok()
-                    && let Some(debug) = debug
-                {
-                    debug.EnableDebugLayer();
-                }
-            }
             let mut device: Option<ID3D12Device> = None;
             if warp {
                 let factory: IDXGIFactory4 =
@@ -313,6 +321,7 @@ impl Host {
     /// Every SM 6.6 hardware adapter and WARP, with its name.
     #[cfg(test)]
     pub fn adapters() -> Vec<(String, Self)> {
+        enable_debug_layer();
         let mut out = Vec::new();
         if std::env::var("DARNER_WARP").is_ok_and(|v| v == "1") {
             if let Ok(h) = Self::new(true) {
