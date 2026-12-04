@@ -956,16 +956,13 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    if let Some(pages) = &cfg.physical_pages_dir {
+        println!("physical_pages_dir : {}", pages.display());
+    }
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
-    report_policy_violations(
-        cfg.game_dir
-            .iter()
-            .chain(&cfg.test_titles)
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
-        |line| println!("{line}"),
-    )
+    report_policy_violations(cfg.configured_paths(), |line| println!("{line}"))
 }
 
 fn report_policy_violations<P: AsRef<Path>>(
@@ -1117,6 +1114,27 @@ mod tests {
         let mut lines = Vec::new();
         super::report_policy_violations([&outside], |line| lines.push(line.to_owned())).unwrap();
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn config_policy_checks_physical_pages_dir() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let outside = std::env::temp_dir().join("darner-config-policy-outside");
+        let cfg = darner_core::Config {
+            game_dir: None,
+            physical_pages_dir: Some(root.join("pages")),
+            cache_dir: outside.join("cache"),
+            data_dir: outside.join("data"),
+            test_titles: Vec::new(),
+            source: None,
+        };
+        let mut lines = Vec::new();
+        let error = super::report_policy_violations(cfg.configured_paths(), |line| {
+            lines.push(line.to_owned());
+        })
+        .unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(error.to_string().contains('1'), "{error}");
     }
 
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
