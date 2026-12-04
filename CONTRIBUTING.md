@@ -2,7 +2,8 @@
 
 Thank you for helping. One person reviews every pull request, so the most useful
 thing you can do is make yours quick to check. Often, that means testing someone
-else's pull request instead of opening another.
+else's pull request instead of opening another: [docs/testing-prs.md](docs/testing-prs.md)
+shows how, step by step, without building Darner before.
 
 **Using a coding agent?** It must follow [AGENTS.md](AGENTS.md). You're
 responsible for what it posts: read the change and the description before they
