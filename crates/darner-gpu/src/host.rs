@@ -90,11 +90,12 @@ const RETIRED_SHARDS: usize = 16;
 
 /// Whether the card called `name` cannot use Resizable BAR at all, so turning it on in the BIOS
 /// does nothing (#82): NVIDIA before the RTX 30 series (GTX, RTX 20, TITAN, older Quadro) and
-/// AMD before the RX 6000 series. Unknown names count as able.
+/// AMD before the RX 6000 series. Unknown names count as able. "GEFORCE RTX 20", not "RTX 20":
+/// the workstation "RTX 2000 Ada Generation" is a later card.
 fn no_resizable_bar(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     let nvidia_old = n.contains("GTX")
-        || n.contains("RTX 20")
+        || n.contains("GEFORCE RTX 20")
         || n.contains("TITAN")
         || n.contains("QUADRO");
     let amd_old = n.contains("RX 5") || n.contains("RX 4") || n.contains("VEGA") || n.contains("RADEON VII");
@@ -107,7 +108,7 @@ fn resizable_bar_by_card_name() {
     for old in ["NVIDIA GeForce RTX 2070 SUPER", "NVIDIA GeForce GTX 1660 Ti", "NVIDIA TITAN RTX", "AMD Radeon RX 5700 XT", "Radeon RX 580", "AMD Radeon RX Vega 64"] {
         assert!(no_resizable_bar(old), "{old}");
     }
-    for able in ["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 4090", "AMD Radeon RX 6700 XT", "AMD Radeon RX 7900 XTX", "AMD Radeon RX 9070 XT", "Intel(R) Arc(TM) A770 Graphics", "NVIDIA RTX A4000"] {
+    for able in ["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 4090", "AMD Radeon RX 6700 XT", "AMD Radeon RX 7900 XTX", "AMD Radeon RX 9070 XT", "Intel(R) Arc(TM) A770 Graphics", "NVIDIA RTX A4000", "NVIDIA RTX 2000 Ada Generation"] {
         assert!(!no_resizable_bar(able), "{able}");
     }
 }
