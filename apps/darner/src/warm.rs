@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod schedule;
 mod stderr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -230,6 +231,16 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         })
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if schedule::on() {
+        // `DARNER_PRELOAD_SCHEDULE=1`: within the early ones and within the rest, the pipelines
+        // an earlier pass found slow go first, the longest first.
+        let text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+        let ms = schedule::recorded_ms(&text);
+        let split = candidates.partition_point(|&n| early.contains(keys[n].as_str()));
+        let (head, tail) = candidates.split_at_mut(split);
+        let (a, b) = (schedule::slow_first(head, |&n| ms.get(keys[n].as_str()).copied()), schedule::slow_first(tail, |&n| ms.get(keys[n].as_str()).copied()));
+        println!("DARNER_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let naming = Instant::now();
@@ -591,6 +602,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     // driver or card was tried again there.
     let bad = bad_keys(&bad, &fingerprint().0);
     let early: HashSet<&str> = early.lines().collect();
+    let slow_text = slow.as_str();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
@@ -599,6 +611,14 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    // `DARNER_PRELOAD_SCHEDULE=1`: the longest recorded first, and chunks handed out as threads
+    // free up, in place of the stripes below.
+    let queue = schedule::on().then(|| {
+        let ms = schedule::recorded_ms(slow_text);
+        let known = schedule::slow_first(&mut all, |&n| ms.get(keys[n].as_str()).copied());
+        println!("DARNER_PRELOAD_SCHEDULE: {known} pipelines of known time first, longest first; chunks handed out as threads free up");
+        schedule::Queue::new(schedule::chunks(all.len(), known, schedule::SLOW_CHUNK, schedule::REST_CHUNK))
+    });
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     println!("opening the pipeline library");
@@ -608,17 +628,25 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let (alive, save_every) = (AtomicUsize::new(0), save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()));
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
-            let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, dir, alive, throttle) = (&count, &made, &dir, &alive, &throttle);
+            let these: Vec<usize> = if queue.is_some() { Vec::new() } else { all.iter().copied().skip(t).step_by(threads).collect() };
+            let (count, made, dir, alive, throttle, queue, all) = (&count, &made, &dir, &alive, &throttle, &queue, &all);
             alive.fetch_add(1, Ordering::AcqRel);
             spawn_library_worker(s, t, move || {
                 let _gone = WorkerGone(alive);
-                known::make(dir, &these, |_, came| {
+                let each = |_: usize, came: Option<(f64, bool)>| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     throttle.line(n);
-                });
+                };
+                match queue {
+                    Some(queue) => {
+                        while let Some(range) = queue.take() {
+                            known::make(dir, &all[range], &each);
+                        }
+                    }
+                    None => known::make(dir, &these, each),
+                }
             })?;
         }
         if let Some(every) = save_every {
