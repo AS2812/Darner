@@ -341,9 +341,21 @@ mod tests {
 
     #[test]
     fn an_empty_path_in_the_file_means_unset() {
+        // The defaults are the user's directories. Answer for them through the
+        // injected environment, so that this test holds whether `default_dir`
+        // reads the process's environment (as it does today) or the injected
+        // one (as #315 makes it): with the latter, an env that answers nothing
+        // cannot resolve a user directory at all, and this test would fail for
+        // a reason that has nothing to do with the empty path it is about.
+        let user_dirs = |k: &str| match k {
+            "LOCALAPPDATA" => Some(std::ffi::OsString::from("appdata")),
+            "XDG_CACHE_HOME" => Some(std::ffi::OsString::from("xdg-cache")),
+            "HOME" => Some(std::ffi::OsString::from("home")),
+            _ => None,
+        };
         let resolve = |text: &str| {
             let file: FileConfig = toml::from_str(text).unwrap();
-            Config::resolve(file.paths, None, |_| None).unwrap()
+            Config::resolve(file.paths, None, user_dirs).unwrap()
         };
         let default = resolve("");
         // `cache_dir = ''` used to be the empty path, and `Path::new("").join`
