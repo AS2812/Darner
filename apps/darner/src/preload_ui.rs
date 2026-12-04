@@ -9,6 +9,12 @@
 //! of which a run draws with about 2,000), not only the ones those runs drew with, so a
 //! place seen for the first time has its pipelines made already.
 //!
+//! The window says what the preload is doing as well as how far: the time in the step, a
+//! line naming the activity from the last line read (opening the saved library, making
+//! pipelines, saving it), and a note when the count has stood still for a minute while the
+//! compiles go on. The preload's lines, and what it logs, are also written to
+//! `<home>\logs\darner-preload-<time>.log`, which a player can attach to a report.
+//!
 //! Drawn by hand with GDI in the project's colours, so it needs no manifest and no common
 //! controls.
 
@@ -17,7 +23,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How the preload ended.
 pub(crate) enum Outcome {
@@ -38,6 +44,23 @@ const STEPS: [&str; 3] = [
     "preload.step.store",
 ];
 
+/// What the preload is doing, from the last line that said.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Activity {
+    None,
+    /// Opening the saved pipeline library, before the first pipeline is made.
+    Opening,
+    /// Making pipelines; a slow one takes seconds.
+    Building,
+    /// Writing the library, the last thing step 3 does.
+    Saving,
+    /// A save found another Darner writing the library and was skipped.
+    LockHeld,
+}
+
+/// A count standing still this long, with compiles going on, gets a note.
+const STILL_AFTER: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 struct Progress {
     /// 0 before the first line, then 1 to 3 ([`STEPS`]).
@@ -46,9 +69,31 @@ struct Progress {
     total: u64,
     /// When the step's first count came, for the time left.
     since: Option<Instant>,
+    /// When the step began, for the time in it.
+    step_since: Option<Instant>,
+    /// When the count last changed.
+    changed: Option<Instant>,
+    activity: Activity,
+    /// A `compile memory` line was seen: the compiles are going on.
+    compiling: bool,
 }
 
-static PROGRESS: Mutex<Progress> = Mutex::new(Progress { step: 0, done: 0, total: 0, since: None });
+impl Progress {
+    const NEW: Progress = Progress {
+        step: 0,
+        done: 0,
+        total: 0,
+        since: None,
+        step_since: None,
+        changed: None,
+        activity: Activity::None,
+        compiling: false,
+    };
+}
+
+static PROGRESS: Mutex<Progress> = Mutex::new(Progress::NEW);
+/// The log file of this preload, for the window.
+static LOG_PATH: Mutex<String> = Mutex::new(String::new());
 /// The preload's process ended by itself.
 static ENDED: AtomicBool = AtomicBool::new(false);
 /// 0: nothing chosen; 1: play now; 2: quit.
@@ -77,15 +122,37 @@ fn number_before(line: &str, word: &str) -> Option<u64> {
 /// What a line the preload printed says of its progress.
 fn note(line: &str, p: &mut Progress) {
     let at = |step: usize, done: u64, total: u64, p: &mut Progress| {
+        let now = Instant::now();
         if p.step != step {
             p.since = None;
+            p.step_since = Some(now);
+            p.changed = Some(now);
+            p.activity = if step >= 2 { Activity::Building } else { Activity::None };
         }
         if p.since.is_none() && done > 0 {
-            p.since = Some(Instant::now());
+            p.since = Some(now);
+        }
+        if (p.done, p.total) != (done, total) {
+            p.changed = Some(now);
         }
         (p.step, p.done, p.total) = (step, done, total);
+        // A count after "opening" or "saving" means pipelines are being made.
+        if done > 0 && step >= 2 && p.activity == Activity::Opening {
+            p.activity = Activity::Building;
+        }
     };
-    if let Some(rest) = line.split_once(" shaders in the cache, file ").map(|(_, r)| r) {
+    if line.contains("compile memory") {
+        p.compiling = true;
+    } else if line.contains("could not acquire the writer lock") {
+        p.activity = Activity::LockHeld;
+    } else if line.starts_with("opening the pipeline library") {
+        if p.step < 3 {
+            at(3, 0, 0, p);
+        }
+        p.activity = Activity::Opening;
+    } else if line.starts_with("saving the pipeline library") {
+        p.activity = Activity::Saving;
+    } else if let Some(rest) = line.split_once(" shaders in the cache, file ").map(|(_, r)| r) {
         if let Some((file, files)) = count_of(rest) {
             at(1, file, files, p);
         }
@@ -94,7 +161,7 @@ fn note(line: &str, p: &mut Progress) {
     } else if line.starts_with("host pipeline library: making ") || line.starts_with("into the pipeline library: ") {
         at(3, 0, number_before(line, " pipelines").unwrap_or(0), p);
     } else if let Some((done, total)) = count_of(line) {
-        let library = line.contains(" in the library");
+        let library = line.contains(" in the library") || line.contains(" in the pipeline library in ");
         if line.split_once(" of ").is_some_and(|(n, _)| n.bytes().all(|b| b.is_ascii_digit())) {
             at(if library { 3 } else { 2 }, done, total, p);
         }
@@ -128,14 +195,51 @@ fn time_left(p: &Progress, now: Instant) -> Option<String> {
     })
 }
 
-/// The lines of the window for `p`: the step, and the count under the bar.
-fn lines(p: &Progress, now: Instant) -> (String, String) {
+/// "7:05" or "1:02:09".
+fn clock(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// The line naming what the preload is doing, for the window; `None` when it has nothing
+/// to say. After [`STILL_AFTER`] without a new count, while compiles go on, a pipeline in
+/// the making is said to be slow, not stuck.
+fn activity_line(p: &Progress, now: Instant) -> Option<String> {
+    let still = || {
+        let quiet = now.duration_since(p.changed?);
+        (p.compiling && quiet >= STILL_AFTER).then_some(quiet)
+    };
+    Some(match p.activity {
+        Activity::None => return None,
+        Activity::Opening => tr("preload.activity.opening").to_owned(),
+        Activity::Building => match still() {
+            Some(quiet) => tr_format("preload.activity.still_working", &[&quiet.as_secs()]),
+            None => tr("preload.activity.building").to_owned(),
+        },
+        Activity::Saving => tr("preload.activity.saving").to_owned(),
+        Activity::LockHeld => tr("preload.activity.lock_held").to_owned(),
+    })
+}
+
+/// The window's hint under the description: step 3's pipelines are written to the
+/// library only when it finishes, unless `DARNER_PRELOAD_SAVE_EVERY` saves them on the way.
+fn play_hint(p: &Progress, saves_on_the_way: bool) -> &'static str {
+    if p.step == 3 && !saves_on_the_way { "preload.play_now_description_store" } else { "preload.play_now_description" }
+}
+
+/// The lines of the window for `p`: the step with the time in it, the count under the bar,
+/// and what it is doing.
+fn lines(p: &Progress, now: Instant) -> (String, String, String) {
+    let activity = activity_line(p, now).unwrap_or_default();
     if p.step == 0 {
-        return (tr("preload.progress.starting").to_owned(), tr("preload.progress.reading_cache").to_owned());
+        return (tr("preload.progress.starting").to_owned(), tr("preload.progress.reading_cache").to_owned(), activity);
     }
-    let step = tr_format("preload.progress.step", &[&p.step, &STEPS.len(), &tr(STEPS[p.step - 1])]);
+    let mut step = tr_format("preload.progress.step", &[&p.step, &STEPS.len(), &tr(STEPS[p.step - 1])]);
+    if let Some(began) = p.step_since {
+        step = tr_format("preload.progress.step_time", &[&step, &clock(now.duration_since(began).as_secs())]);
+    }
     if p.total == 0 {
-        return (step, tr("preload.progress.counting").to_owned());
+        return (step, tr("preload.progress.counting").to_owned(), activity);
     }
     let what = if p.step == 1 { "preload.progress.files" } else { "preload.progress.pipelines" };
     let mut count = tr_format(
@@ -146,34 +250,73 @@ fn lines(p: &Progress, now: Instant) -> (String, String) {
         count.push_str("  ");
         count.push_str(&left);
     }
-    (step, count)
+    (step, count, activity)
+}
+
+/// Where this preload's log goes: `<home>\logs\darner-preload-<time>-<pid>.log`, the five
+/// newest of those kept. `None` when the folder cannot be made (the preload then logs to
+/// the console only).
+fn log_path() -> Option<std::path::PathBuf> {
+    const PREFIX: &str = "darner-preload-";
+    let logs = crate::play::home().ok()?.join("logs");
+    std::fs::create_dir_all(&logs).ok()?;
+    let mut old: Vec<_> = std::fs::read_dir(&logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(PREFIX))
+        .map(|e| (e.file_name(), e.path()))
+        .collect();
+    // The stamp in the name sorts by time.
+    old.sort();
+    for (_, gone) in old.iter().rev().skip(4) {
+        let _ = std::fs::remove_file(gone);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    Some(logs.join(format!("{PREFIX}{}-{}.log", crate::play::stamp(now), std::process::id())))
 }
 
 /// Runs the preload of `folder` with `program` and shows its window until it ends or the
 /// player chooses. Without a window (none could be made) it runs to its end as before.
 pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
-    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Progress { step: 0, done: 0, total: 0, since: None };
+    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Progress::NEW;
     ENDED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
-    let child = Command::new(program)
-        .arg("preload")
-        .arg(folder)
-        .arg("--all")
-        // Its own lines in this window; the start's log is the title's.
-        .env_remove("DARNER_LOG_FILE")
-        .stdout(Stdio::piped())
-        .spawn();
+    // Its own log, for a player to attach; the start's log is the title's.
+    let log = log_path();
+    *LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = log.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    let mut command = Command::new(program);
+    command.arg("preload").arg(folder).arg("--all").env_remove("DARNER_LOG_FILE");
+    if let Some(log) = &log {
+        command.env("DARNER_LOG_FILE", log);
+    }
+    // stderr too: the log lines (`compile memory`, a save skipped) come there.
+    let child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(child) => child,
         Err(e) => return Outcome::Finished(Err(e)),
     };
+    // The lines printed (not logged by the child) are added to the same file.
+    let mut file = log.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let reader = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 println!("{line}");
+                if let Some(file) = file.as_mut() {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{line}");
+                }
                 note(&line, &mut PROGRESS.lock().unwrap_or_else(|e| e.into_inner()));
             }
             ENDED.store(true, Ordering::Relaxed);
+        })
+    });
+    let err_reader = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                note(&line, &mut PROGRESS.lock().unwrap_or_else(|e| e.into_inner()));
+            }
         })
     });
     window::show();
@@ -189,6 +332,12 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     let status = child.wait();
     if let Some(reader) = reader {
         let _ = reader.join();
+    }
+    if let Some(reader) = err_reader {
+        let _ = reader.join();
+    }
+    if let Some(log) = &log {
+        println!("{}", tr_format("preload.log", &[&log.display()]));
     }
     match choice {
         1 => Outcome::PlayNow,
@@ -217,16 +366,17 @@ mod window {
     };
 
     /// The client area at 96 dots an inch.
-    const SIZE: (i32, i32) = (600, 262);
+    const SIZE: (i32, i32) = (600, 306);
     const MARGIN: i32 = 26;
     /// Play now and Quit, at 96 dots an inch: left, top, right, bottom.
-    const PLAY: [i32; 4] = [SIZE.0 - MARGIN - 160, 204, SIZE.0 - MARGIN, 240];
-    const QUIT: [i32; 4] = [SIZE.0 - MARGIN - 160 - 12 - 96, 204, SIZE.0 - MARGIN - 160 - 12, 240];
+    const PLAY: [i32; 4] = [SIZE.0 - MARGIN - 160, 226, SIZE.0 - MARGIN, 262];
+    const QUIT: [i32; 4] = [SIZE.0 - MARGIN - 160 - 12 - 96, 226, SIZE.0 - MARGIN - 160 - 12, 262];
     const DT_LEFT: u32 = 0x0;
     const DT_CENTER: u32 = 0x1;
     const DT_VCENTER: u32 = 0x4;
     const DT_SINGLELINE: u32 = 0x20;
     const DT_NOPREFIX: u32 = 0x800;
+    const DT_PATH_ELLIPSIS: u32 = 0x4000;
     const VK_RETURN: usize = 0x0D;
 
     const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -301,7 +451,9 @@ mod window {
     /// `dc` is a device context the size of the client area.
     unsafe fn paint(dc: HDC, client: &RECT) {
         let p = progress();
-        let (step, count) = lines(&p, Instant::now());
+        let (step, count, activity) = lines(&p, Instant::now());
+        let hint = super::play_hint(&p, crate::warm::save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()).is_some());
+        let log = super::LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let hover = HOVER.load(Ordering::Relaxed);
         unsafe {
             fill(dc, client, BACK);
@@ -318,8 +470,13 @@ mod window {
                 fill(dc, &RECT { right: bar.left + width as i32, ..bar }, GREEN);
             }
             text(dc, &count, [MARGIN, 114, right, 136], 15, 400, WHITE, DT_LEFT);
-            text(dc, super::tr("preload.description"), [MARGIN, 150, right, 170], 13, 400, DIM, DT_LEFT);
-            text(dc, super::tr("preload.play_now_description"), [MARGIN, 170, right, 190], 13, 400, DIM, DT_LEFT);
+            text(dc, &activity, [MARGIN, 138, right, 158], 13, 400, SOFT, DT_LEFT);
+            text(dc, super::tr("preload.description"), [MARGIN, 172, right, 192], 13, 400, DIM, DT_LEFT);
+            text(dc, super::tr(hint), [MARGIN, 192, right, 212], 13, 400, DIM, DT_LEFT);
+            if !log.is_empty() {
+                let shown = super::tr_format("preload.log", &[&log]);
+                text(dc, &shown, [MARGIN, 276, right, 296], 11, 400, DIM, DT_LEFT | DT_PATH_ELLIPSIS);
+            }
             let play = rect(PLAY);
             fill(dc, &play, if hover == 1 { GREEN_HOT } else { GREEN });
             text(dc, super::tr("preload.play_now"), PLAY, 15, 600, INK, DT_CENTER | DT_VCENTER);
@@ -469,7 +626,7 @@ mod tests {
     use super::*;
 
     fn after(lines_in: &[&str]) -> Progress {
-        let mut p = Progress { step: 0, done: 0, total: 0, since: None };
+        let mut p = Progress::NEW;
         for line in lines_in {
             note(line, &mut p);
         }
@@ -505,16 +662,77 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1000000), "1,000,000");
         let now = Instant::now();
-        let p = Progress { step: 0, done: 0, total: 0, since: None };
+        let p = Progress::NEW;
         assert_eq!(lines(&p, now).0, "Getting started");
         let since = now.checked_sub(std::time::Duration::from_secs(600));
-        let p = Progress { step: 2, done: 21000, total: 84000, since };
-        let (step, count) = lines(&p, now);
+        let p = Progress { step: 2, done: 21000, total: 84000, since, ..Progress::NEW };
+        let (step, count, _) = lines(&p, now);
         assert_eq!(step, "Step 2 of 3: Building pipelines");
         assert_eq!(count, "21,000 of 84,000 pipelines  (25 %)  about 30 min left");
         // too early to say
-        let p = Progress { step: 2, done: 100, total: 84000, since: now.checked_sub(std::time::Duration::from_secs(2)) };
+        let p = Progress { step: 2, done: 100, total: 84000, since: now.checked_sub(Duration::from_secs(2)), ..Progress::NEW };
         assert_eq!(lines(&p, now).1, "100 of 84,000 pipelines  (0 %)");
+    }
+
+    #[test]
+    fn the_step_has_its_time_and_the_activity_its_line() {
+        assert_eq!(clock(5), "0:05");
+        assert_eq!(clock(725), "12:05");
+        assert_eq!(clock(3729), "1:02:09");
+        let now = Instant::now();
+        let ago = |s: u64| now.checked_sub(Duration::from_secs(s));
+        let p = Progress { step: 3, total: 822, step_since: ago(125), changed: ago(125), activity: Activity::Building, ..Progress::NEW };
+        let (step, count, activity) = lines(&p, now);
+        assert_eq!(step, "Step 3 of 3: Storing them for loading  (2:05 in this step)");
+        assert_eq!(count, "0 of 822 pipelines  (0 %)");
+        assert_eq!(activity, "Making pipelines. A slow one can take seconds.");
+    }
+
+    #[test]
+    fn what_the_last_line_said_is_the_activity() {
+        let known = "into the pipeline library: 822 pipelines (loading and slow ones), 8 threads";
+        let p = after(&[known]);
+        assert_eq!((p.step, p.activity), (3, Activity::Building));
+        let p = after(&[known, "opening the pipeline library"]);
+        assert_eq!(p.activity, Activity::Opening);
+        // the first count means it is making them
+        let p = after(&[known, "opening the pipeline library", "5 of 822 in the library, 3 s"]);
+        assert_eq!((p.done, p.activity), (5, Activity::Building));
+        let p = after(&[known, "822 of 822 in the library, 90 s", "saving the pipeline library"]);
+        assert_eq!(p.activity, Activity::Saving);
+        // the library's own warning, from stderr
+        let warn = "2026-12-04T10:00:00Z  WARN darner_gpu::pipeline::library: host pipeline library not saved this time: could not acquire the writer lock";
+        let p = after(&[known, warn]);
+        assert_eq!(p.activity, Activity::LockHeld);
+        // the end line is still step 3
+        let p = after(&[known, "822 of 822 in the pipeline library in 95 s"]);
+        assert_eq!((p.step, p.done, p.total), (3, 822, 822));
+        // an opening line first (the preload can say it before the count line): step 3
+        let p = after(&["opening the pipeline library"]);
+        assert_eq!((p.step, p.activity), (3, Activity::Opening));
+    }
+
+    #[test]
+    fn a_count_standing_still_is_said_to_be_work_only_while_compiles_go_on() {
+        let now = Instant::now();
+        let ago = |s: u64| now.checked_sub(Duration::from_secs(s));
+        let mut p = Progress { step: 3, done: 3, total: 822, changed: ago(90), activity: Activity::Building, ..Progress::NEW };
+        assert_eq!(activity_line(&p, now).unwrap(), "Making pipelines. A slow one can take seconds.");
+        note("2026-12-04T10:00:00Z  INFO darner_gpu::compilemem: compile memory: process 900 MB private", &mut p);
+        assert!(p.compiling);
+        assert_eq!(activity_line(&p, now).unwrap(), "Still working: no new count for 90 s. Large pipelines take a while.");
+        // under a minute: the plain line
+        p.changed = ago(59);
+        assert_eq!(activity_line(&p, now).unwrap(), "Making pipelines. A slow one can take seconds.");
+        assert_eq!(activity_line(&Progress::NEW, now), None);
+    }
+
+    #[test]
+    fn the_play_now_hint_is_true_for_step_three() {
+        let p = Progress { step: 3, ..Progress::NEW };
+        assert_eq!(play_hint(&p, false), "preload.play_now_description_store");
+        assert_eq!(play_hint(&p, true), "preload.play_now_description");
+        assert_eq!(play_hint(&Progress { step: 2, ..Progress::NEW }, false), "preload.play_now_description");
     }
 }
 
@@ -533,6 +751,7 @@ mod demo {
             done: 21000,
             total: 83559,
             since: Instant::now().checked_sub(std::time::Duration::from_secs(640)),
+            ..Progress::NEW
         };
         std::thread::spawn(move || {
             for _ in 0..secs * 4 {
