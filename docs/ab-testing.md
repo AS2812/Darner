@@ -46,17 +46,23 @@ than C in every round.
 The play log is in `%LOCALAPPDATA%\darner\logs\` (or under `DARNER_HOME`).
 Two lines matter:
 
-- Every 5 s: `<N> fps, <M> ms/frame (...), <D> draws/frame, ...`. This is the
-  average over those seconds. Take the lines from your fixed window (for
-  example the last 180 s of the run) and average their `fps`.
+- About every 5 s: `<N> fps, <M> ms/frame (...), <D> draws/frame, ...`. The
+  `fps` value covers only the most recent counting interval of about 1 s, not
+  the 5 s. Take the lines from your fixed window (for example the last 180 s of
+  the run) and report their median and how many lines there were. For the
+  average fps over the whole window, use the per-frame CSV below: 1000 times
+  the number of complete frame intervals, divided by their total `frame_ms`.
 - Every second: `frame times: <n> frames, median .. ms, p95 .., p99 .., longest ..`.
   The p99 is the "1 % low" of that second: `1000 / p99` is the 1 % low in fps.
-  Average the p99 values over the same window.
+  The average of these per-second p99s is not the whole-window p99 and is
+  usually lower (in one reported 45 s run on another GPU: 56.7 ms against
+  66.8 ms). Use the whole-window p99 from the CSV.
 
-For an exact 1 % low over a whole run, set `DARNER_BENCH_CSV=<new file>`: one
-row per rendered frame (generated frames are not rows), and the file must not
-exist yet. Sort `frame_ms` and take the 99th percentile; the 1 % low is
-`1000 / p99`, the same meaning as above (not the average of the slowest 1 %).
+For the whole-window average fps and 1 % low, set `DARNER_BENCH_CSV=<new file>`:
+one row per rendered frame (generated frames are not rows), and the file must
+not exist yet. Take the 99th percentile of the individual `frame_ms` values
+over your window; the 1 % low is `1000 / p99` (not the average of the slowest
+1 %). Average fps is as above.
 The file has about 100 columns, documented at the top of
 `crates/darner-gpu/src/bench.rs`. The few that matter here: `elapsed_ms`
 (cut a window by it), `frame_ms`, `prep_ms` (the layer's preparing) against
