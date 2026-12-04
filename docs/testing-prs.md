@@ -62,9 +62,13 @@ Git prints a note about a "detached HEAD" after the checkout. That is expected.
 
 ## 3. Build and play
 
-Put the path to **your own** `game_scarlett_master.exe` in this line:
+Put the path to **your own** `game_scarlett_master.exe` in the second line.
+The first line keeps this test's settings, logs and shader caches in a
+`test-home` folder inside the clone, so your normal Darner folder is not touched.
+Run both lines in the same window as step 2.
 
 ```powershell
+$env:DARNER_HOME = "$PWD\test-home"
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More '<SWITCH>'
 ```
 
@@ -73,9 +77,14 @@ block in step 2 and add `-Dlss off` to this line: DLSS needs an NVIDIA card, and
 script says so and plays without it.
 
 The first start builds Darner, which takes a few minutes; later starts are
-quick. To compare, run the same line **without** `-More '<SWITCH>'`, so the
+quick. Because `test-home` starts empty, the first game start there compiles
+shaders again: expect stutter at first, or let the preload run. To compare, run the same line **without** `-More '<SWITCH>'`, so the
 change is off. Several switches go in one quoted string, separated by commas:
 `-More 'DARNER_A=1,DARNER_B=1'`.
+
+The default build (`fast`) is not fully optimised. For an fps comparison, add
+`-Build release` to both runs (it takes more than 10 minutes to build), or say
+that both runs used the same build.
 
 ## 4. Report
 
@@ -85,7 +94,9 @@ Post in the pull request, or where the test was asked for:
 - your graphics card, Windows version, and anything the test asked about;
 - if something went wrong, the log, attached as a file, not pasted. The
   script prints its path when it starts (`Log: ...`); it is the newest
-  `darner-nvidia-*.log` in `%LOCALAPPDATA%\darner\logs\`.
+  `darner-nvidia-*.log` in `test-home\logs\` inside the clone.
 
-When you are done, you can delete the `darner-pr<N>` folder. Your own Darner
-folder and settings are not changed by this.
+When you are done, you can delete the `darner-pr<N>` folder. With
+`DARNER_HOME` set as above, your own Darner folder, settings and caches are
+not changed by this. If you open a new window later, set it again before
+the play line.
