@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod schedule;
 mod stderr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -230,6 +231,16 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         })
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if schedule::on() {
+        // `DARNER_PRELOAD_SCHEDULE=1`: within the early ones and within the rest, the pipelines
+        // an earlier pass found slow go first, the longest first.
+        let text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+        let ms = schedule::recorded_ms(&text);
+        let split = candidates.partition_point(|&n| early.contains(keys[n].as_str()));
+        let (head, tail) = candidates.split_at_mut(split);
+        let (a, b) = (schedule::slow_first(head, |&n| ms.get(keys[n].as_str()).copied()), schedule::slow_first(tail, |&n| ms.get(keys[n].as_str()).copied()));
+        println!("DARNER_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let naming = Instant::now();
@@ -263,12 +274,20 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mut todo = all;
     for round in 1..=ROUNDS {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
-        let next = AtomicUsize::new(0);
+        let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let answered = Mutex::new(HashSet::<usize>::new());
+        let threads = jobs.min(chunks.len());
         std::thread::scope(|s| {
-            for _ in 0..jobs.min(chunks.len()) {
+            for _ in 0..threads {
                 s.spawn(|| {
-                    'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let slot = slots.fetch_add(1, Ordering::Relaxed);
+                    // Parked here while paused or over the preload's limit (off unless
+                    // DARNER_PRELOAD_CONTROLS=1): no chunk is taken and no child started, so
+                    // the silent-child watchdog has nothing to time.
+                    'chunks: while let Some(&chunk) = {
+                        crate::preload_gate::wait_turn(slot, threads);
+                        chunks.get(next.fetch_add(1, Ordering::Relaxed))
+                    } {
                         let mut rest = chunk;
                         let mut failed_starts = 0;
                         while !rest.is_empty() {
@@ -407,6 +426,40 @@ fn mark_fingerprint(base: &str, program: &str, card: &str, shared: bool) -> Stri
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// Whether the progress line for `n` finished is due: the first one, then after two
+/// seconds or a hundredth of `total` (at least one) since the last line printed, whichever
+/// comes first. The preload's window reads these lines; every 250 or 500 pipelines left it
+/// with no sign of life through the slow ones.
+fn progress_due(n: usize, last_n: usize, total: usize, since_last: Duration) -> bool {
+    n > last_n && (last_n == 0 || since_last >= Duration::from_secs(2) || n - last_n >= (total / 100).max(1))
+}
+
+/// Decides, across the library workers, when the next `N of M in the library` line is printed.
+struct Throttle {
+    began: Instant,
+    total: usize,
+    /// The count and the time (ms since `began`) of the last line.
+    last: Mutex<(usize, u64)>,
+}
+
+impl Throttle {
+    fn new(began: Instant, total: usize) -> Self {
+        Self { began, total, last: Mutex::new((0, 0)) }
+    }
+
+    /// Prints the line for `n` if it is due.
+    fn line(&self, n: usize) {
+        let now = self.began.elapsed();
+        let mut last = lock(&self.last);
+        let since = now.saturating_sub(Duration::from_millis(last.1));
+        if progress_due(n, last.0, self.total, since) {
+            *last = (n, now.as_millis() as u64);
+            drop(last);
+            println!("{n} of {} in the library, {:.0} s", self.total, now.as_secs_f64());
+        }
+    }
+}
+
 /// Makes the host pipelines of `made` (the workers' driver cache has them) in this process,
 /// so that each is stored in the game's host pipeline library, and saves it. Each is marked
 /// done after a save that has it, so an interrupted pass keeps its marks true.
@@ -430,6 +483,7 @@ fn fill_library(
         .unwrap_or(THREADS)
         .clamp(1, 16);
     let (count, stored) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let throttle = Throttle::new(began, made.len());
     let pending = Mutex::new(Vec::<usize>::new());
     let flush = || {
         // Taken before the save: everything in the list was stored before it was put there.
@@ -444,7 +498,7 @@ fn fill_library(
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
-            let (count, stored, pending, flush) = (&count, &stored, &pending, &flush);
+            let (count, stored, pending, flush, throttle) = (&count, &stored, &pending, &flush, &throttle);
             spawn_library_worker(s, t, move || {
                 let mut last = None;
                 known::make(dir, &these, |n, came| match came {
@@ -455,9 +509,7 @@ fn fill_library(
                             lock(pending).push(n);
                         }
                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;
-                        if c.is_multiple_of(250) {
-                            println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
-                        }
+                        throttle.line(c);
                         if c.is_multiple_of(SAVE_EVERY) {
                             flush();
                         }
@@ -510,7 +562,7 @@ fn spawn_library_worker<'scope, 'env>(
 /// whole file (1 to 2 GB once warm) however few pipelines were added, so a time bounds the
 /// writing, where a count would write the same file more often through the quick pipelines.
 /// Anything that is not a whole number of seconds, and 0, is off; less than 30 is 30.
-fn save_every_from(value: Option<&str>) -> Option<Duration> {
+pub(crate) fn save_every_from(value: Option<&str>) -> Option<Duration> {
     const LEAST_S: u64 = 30;
     let s: u64 = value?.trim().parse().ok()?;
     (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
@@ -558,6 +610,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     // driver or card was tried again there.
     let bad = bad_keys(&bad, &fingerprint().0);
     let early: HashSet<&str> = early.lines().collect();
+    let slow_text = slow.as_str();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
@@ -566,26 +619,46 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    // `DARNER_PRELOAD_SCHEDULE=1`: the longest recorded first, and chunks handed out as threads
+    // free up, in place of the stripes below.
+    let queue = schedule::on().then(|| {
+        let ms = schedule::recorded_ms(slow_text);
+        let known = schedule::slow_first(&mut all, |&n| ms.get(keys[n].as_str()).copied());
+        println!("DARNER_PRELOAD_SCHEDULE: {known} pipelines of known time first, longest first; chunks handed out as threads free up");
+        schedule::Queue::new(schedule::chunks(all.len(), known, schedule::SLOW_CHUNK, schedule::REST_CHUNK))
+    });
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    println!("opening the pipeline library");
     let began = Instant::now();
+    let throttle = Throttle::new(began, all.len());
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (alive, save_every) = (AtomicUsize::new(0), save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()));
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
-            let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir, alive) = (&count, &made, all.len(), &dir, &alive);
+            let these: Vec<usize> = if queue.is_some() { Vec::new() } else { all.iter().copied().skip(t).step_by(threads).collect() };
+            let (count, made, dir, alive, throttle, queue, all) = (&count, &made, &dir, &alive, &throttle, &queue, &all);
             alive.fetch_add(1, Ordering::AcqRel);
             spawn_library_worker(s, t, move || {
                 let _gone = WorkerGone(alive);
-                known::make(dir, &these, |_, came| {
-                    let Some((_, there)) = came else { return };
+                let each = |_: usize, came: Option<(f64, bool)>| {
+                    let Some((_, there)) = came else {
+                        // Before the next pipeline (DARNER_PRELOAD_CONTROLS=1 only).
+                        crate::preload_gate::wait_turn(t, threads);
+                        return;
+                    };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(500) {
-                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+                    throttle.line(n);
+                };
+                match queue {
+                    Some(queue) => {
+                        while let Some(range) = queue.take() {
+                            known::make(dir, &all[range], &each);
+                        }
                     }
-                });
+                    None => known::make(dir, &these, each),
+                }
             })?;
         }
         if let Some(every) = save_every {
@@ -597,6 +670,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         }
         Ok(())
     })?;
+    println!("saving the pipeline library");
     known::keep_preloaded_library().context("saving the preloaded host pipeline library")?;
     println!(
         "{} of {} in the pipeline library in {:.0} s",
@@ -756,6 +830,24 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn a_progress_line_is_due_by_time_or_by_a_hundredth_whichever_comes_first() {
+        use super::progress_due as due;
+        let (quick, slow) = (Duration::from_millis(100), Duration::from_secs(2));
+        // the first one at once
+        assert!(due(1, 0, 5000, Duration::ZERO));
+        // nothing new: nothing to say
+        assert!(!due(10, 10, 5000, slow));
+        // 5000 pipelines: a hundredth is 50
+        assert!(!due(59, 10, 5000, quick));
+        assert!(due(60, 10, 5000, quick));
+        // or two seconds, even for one pipeline
+        assert!(!due(11, 10, 5000, Duration::from_millis(1999)));
+        assert!(due(11, 10, 5000, slow));
+        // a short list: every pipeline
+        assert!(due(4, 3, 40, Duration::ZERO));
+    }
 
     #[test]
     fn save_every_is_off_unless_seconds() {

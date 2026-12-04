@@ -31,7 +31,7 @@
 //! key held down repeats.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -92,6 +92,40 @@ const IMPORT: usize = 4;
 /// change can be undone. An action the player picks, so no switch turns it on; auto-detect
 /// never runs by itself in the game.
 const AUTO: usize = 5;
+/// The action that zips the logs for a bug report (`crate::log_zip`), and what is said of it
+/// while it is picked.
+const LOGS: usize = 6;
+const ABOUT_LOGS: [&str; 3] = [
+    "ZIPS THE NEWEST PLAY LOG AND CRASH LOGS AND SHOWS THE ZIP",
+    "IN FILE EXPLORER: ATTACH THAT ZIP TO YOUR ISSUE REPORT.",
+    "NO SAVES, SETTINGS OR GAME FILES GO IN IT.",
+];
+/// The note while the logs are zipped (on a thread of its own: a large log takes a moment).
+const ZIPPING_LOGS: &str = "ZIPPING THE LOGS, ONE MOMENT";
+/// The notes when the zip thread is done: the zip is made, no log was found, or it failed.
+const ZIPPED_LOGS: &str = "FILE EXPLORER OPENS WITH THE ZIP";
+const NO_LOGS_FOUND: &str = "NO LOG FOUND: NOTHING WAS ZIPPED";
+/// What the zip thread says when it is done, taken by [`Menu::frame`] into the note.
+static ZIP_DONE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The note for how zipping the logs went; `true`: the zip is made and should be shown.
+fn zip_note(outcome: &std::io::Result<(PathBuf, Vec<String>)>) -> (String, bool) {
+    use std::io::ErrorKind;
+    match outcome {
+        Ok((_, names)) if names.is_empty() => (NO_LOGS_FOUND.to_owned(), false),
+        Ok(_) => (ZIPPED_LOGS.to_owned(), true),
+        Err(e) if e.kind() == ErrorKind::NotFound && e.to_string() == "no logs found" => (NO_LOGS_FOUND.to_owned(), false),
+        Err(e) => {
+            let why = match e.kind() {
+                ErrorKind::PermissionDenied => "ACCESS DENIED",
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "DISK FULL",
+                ErrorKind::NotFound => "A LOG OR FOLDER IS GONE",
+                _ => "SEE THE LOG FILE",
+            };
+            (format!("ZIP FAILED: {why}"), false)
+        }
+    }
+}
 const AUTO_TITLE: &str = "AUTO-DETECT";
 const AUTO_HELP: &str = "UP/DOWN PICK  ENTER SELECTS";
 /// With a pad driving F1 (as IMPORT SAVE's list does).
@@ -210,7 +244,7 @@ const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 fn page_of(var: &str) -> &'static str {
     match var {
         X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
-        "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
+        "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_EXPOSURE" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
@@ -469,6 +503,12 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "menu.help.shadow_lift.3",
 ];
 
+const ABOUT_EXPOSURE: [&str; 3] = [
+    "menu.help.exposure.1",
+    "menu.help.exposure.2",
+    "menu.help.exposure.3",
+];
+
 /// The rows a preset sets. Water light and the two passes left out stay as the defaults
 /// have them in every preset: turned on they show dark blocks underwater (#739) and smears.
 const PRESET_ROWS: &[&str] = &[
@@ -573,6 +613,7 @@ const ITEMS: &[Item] = &[
     Item { var: MIP_BIAS, label: "TEXTURE LOD BIAS", values: &[("", "OFF"), ("auto", "AUTO (DLSS)"), ("auto-soft", "AUTO SOFT"), ("-3", "-3.00"), ("-2.75", "-2.75"), ("-2.5", "-2.50"), ("-2.25", "-2.25"), ("-2", "-2.00"), ("-1.75", "-1.75"), ("-1.5", "-1.50"), ("-1.25", "-1.25"), ("-1", "-1.00"), ("-0.75", "-0.75"), ("-0.5", "-0.50"), ("-0.25", "-0.25"), ("0", "0.00"), ("0.25", "+0.25"), ("0.5", "+0.50"), ("0.75", "+0.75"), ("1", "+1.00")], live: true },
     Item { var: "DARNER_AMBIENT", label: "menu.setting.light_estimate", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "menu.value.off")], live: false },
     Item { var: "DARNER_SHADOW_LIFT", label: "menu.setting.gray_shadow_lift", values: &[("0", "menu.option.gray_shadow_lift.0"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "menu.option.gray_shadow_lift.0_3")], live: true },
+    Item { var: "DARNER_EXPOSURE", label: "menu.setting.exposure", values: &[("-1", "-1 EV"), ("-0.5", "-0.5 EV"), ("0", "menu.option.exposure.0"), ("0.5", "+0.5 EV"), ("1", "+1 EV")], live: true },
     Item { var: "DARNER_PROBE_NEUTRAL", label: "menu.setting.neutral_probe_light", values: &[("0.3", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_AMBIENT_SPECULAR", label: "menu.setting.reflection_estimate", values: ON_UNSET, live: false },
     Item { var: "DARNER_AMBIENT_AIR", label: "menu.setting.fog_cap", values: &[("0.5", "0.5"), ("0.6", "0.6"), ("0.75", "0.75"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "menu.value.none")], live: false },
@@ -985,14 +1026,15 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "DARNER_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        "DARNER_EXPOSURE" => ABOUT_EXPOSURE,
         SHARPEN => [
             "menu.setting.sharpen_amount.help.1",
             "menu.setting.sharpen_amount.help.2",
             "menu.setting.sharpen_amount.help.3",
         ],
         MIP_BIAS => [
-            "ADDS TO THE GAME TEXTURE LOD BIAS. MINUS = SHARPER, MAY",
-            "SHIMMER. AUTO: NVIDIA ADVICE FOR DLSS; SOFT: 1 STEP LESS.",
+            "ADDS TO THE GAME LOD BIAS. MINUS = SHARPER, MAY SHIMMER,",
+            "MAY COST FPS (AUTO MOST). SOFT: 1 LESS.",
             "NEW SAMPLERS FOLLOW AT ONCE; FULL EFFECT AT NEXT START.",
         ],
         SHARPENER => [
@@ -1031,13 +1073,14 @@ const ABOUT_SAVE_QUIT: [&str; 3] = [
     "",
 ];
 /// The lines after the settings; the three that save are the last.
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "menu.action.preload_shaders",
     "menu.action.clear_shader_cache",
     "menu.action.reset",
     "menu.action.export_save",
     "menu.action.import_save",
     "AUTO-DETECT: RUN AGAIN",
+    "ZIP LOGS FOR A BUG REPORT",
     "menu.action.close",
     "menu.action.save_and_quit",
     "menu.action.save_and_restart",
@@ -1045,10 +1088,10 @@ const ACTIONS: [&str; 10] = [
 ];
 /// The line that closes the menu, and the lines that save: and close the game, and start it
 /// again, and no more.
-const CLOSE: usize = 6;
-const SAVE_QUIT: usize = 7;
-const SAVE_RESTART: usize = 8;
-const SAVE_NEXT: usize = 9;
+const CLOSE: usize = 7;
+const SAVE_QUIT: usize = 8;
+const SAVE_RESTART: usize = 9;
+const SAVE_NEXT: usize = 10;
 
 /// What "AUTO-DETECT: RUN AGAIN" did, shown in place of the settings: UNDO, one line per change
 /// (old -> new, and whether the old value was the player's or auto-detect's), the one-line
@@ -1467,6 +1510,10 @@ fn format_fps_line(tenths: u32, per: u32) -> String {
 fn index_of(item: &Item, value: &str) -> Option<usize> {
     if matches!(item.var, "DARNER_SHADOW_LIFT" | SHARPEN | PRELOAD_JOBS) && value.is_empty() {
         return Some(0);
+    }
+    // Unset is OFF, the middle step.
+    if item.var == "DARNER_EXPOSURE" && value.is_empty() {
+        return item.values().iter().position(|(v, _)| *v == "0");
     }
     item.values().iter().position(|(v, _)| *v == value)
 }
@@ -1909,7 +1956,7 @@ fn value_colour(var: &str, shown: &str) -> Rgb {
     }
     match shown {
         "menu.value.on" | "menu.value.shown" | "menu.option.reflex.boost" | "2X" | "3X" | "4X" | "5X" | "menu.option.frame_generation.6" => theme::MINT,
-        "menu.value.off" | "menu.value.hidden" | "menu.value.none" | "menu.option.gray_shadow_lift.0"
+        "menu.value.off" | "menu.value.hidden" | "menu.value.none" | "menu.option.gray_shadow_lift.0" | "menu.option.exposure.0"
         | "menu.option.stats_transparency.default" | "menu.value.stage_off" | "menu.option.join_parts.default" | "menu.value.not_set" => theme::MUTED,
         _ if matches!(var, PRESET | DLSS | X_RES | S_RES | CONSOLE | BINDS) => theme::CYAN,
         _ => theme::TEXT,
@@ -1920,7 +1967,7 @@ fn value_colour(var: &str, shown: &str) -> Rgb {
 fn action_colour(action: usize, picked: bool) -> Rgb {
     match action {
         SAVE_RESTART | SAVE_QUIT => theme::PINK,
-        SAVE_NEXT | EXPORT | IMPORT | AUTO => theme::CYAN,
+        SAVE_NEXT | EXPORT | IMPORT | AUTO | LOGS => theme::CYAN,
         CLEAR | RESET => theme::AMBER,
         _ if picked => theme::TEXT,
         _ => theme::LABEL,
@@ -2757,6 +2804,8 @@ impl Menu {
             (ABOUT_EXPORT, theme::CYAN)
         } else if self.at == ITEMS.len() + IMPORT {
             (ABOUT_IMPORT, theme::CYAN)
+        } else if self.at == ITEMS.len() + LOGS {
+            (ABOUT_LOGS, theme::CYAN)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             (ABOUT_MFG, theme::AMBER)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
@@ -3190,6 +3239,42 @@ impl Menu {
         self.import_at = picked.and_then(|p| self.imports.iter().position(|n| *n == p)).unwrap_or(0);
     }
 
+    /// Zips the logs for a bug report into `reports` in the home folder and shows the zip in
+    /// File Explorer, on a thread of its own: level-9 deflate of a long play log takes a while,
+    /// and the game keeps drawing meanwhile. The outcome goes to the log.
+    fn zip_logs(&mut self) {
+        let Some(home) = crate::log_zip::home() else {
+            self.note = "NO HOME FOLDER FOR THE LOGS IN THIS START".to_owned();
+            return;
+        };
+        let titles: Vec<_> = crate::save_share::data().into_iter().collect();
+        let current = crate::log_zip::current_log();
+        let zipping = std::thread::Builder::new().name("darner-log-zip".to_owned()).spawn(move || {
+            // In the game a log is tailed at a lower cap than the command's: the zip is built
+            // in the game's own memory.
+            let outcome = crate::log_zip::make_capped(&home, &titles, current.as_deref(), crate::log_zip::MOST_IN_GAME, crate::log_zip::TAIL);
+            match &outcome {
+                Ok((zip, names)) => {
+                    if names.is_empty() {
+                        tracing::warn!(zip = %zip.display(), "settings menu: the logs zip holds no log file");
+                    }
+                    tracing::info!(zip = %zip.display(), files = ?names, "settings menu: logs zipped for a report");
+                }
+                Err(e) => tracing::warn!(error = %e, home = %home.display(), "settings menu: logs not zipped"),
+            }
+            let (note, show) = zip_note(&outcome);
+            if let (true, Ok((zip, _))) = (show, &outcome) {
+                crate::log_zip::show(zip);
+            }
+            *ZIP_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+        });
+        self.note = match zipping {
+            Ok(_) => ZIPPING_LOGS,
+            Err(_) => "THE LOGS COULD NOT BE ZIPPED",
+        }
+        .to_owned();
+    }
+
     /// Writes the game's save into a new zip in `Saves`.
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
@@ -3516,6 +3601,7 @@ impl Menu {
             RESET => self.reset(),
             AUTO => self.run_auto(),
             EXPORT => self.export_save(),
+            LOGS => self.zip_logs(),
             IMPORT => {
                 self.read_imports();
                 self.import_at = 0;
@@ -3635,6 +3721,10 @@ impl Menu {
     /// A frame was presented: the keys, mouse clicks, cursor hover, and wheel notches since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
+        if let Some(done) = ZIP_DONE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.note = done;
+            self.changed = true;
+        }
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
@@ -4832,6 +4922,8 @@ mod tests {
                     assert_eq!(about, ABOUT_EXPORT.map(tr));
                 } else if at == ITEMS.len() + IMPORT {
                     assert_eq!(about, ABOUT_IMPORT.map(tr));
+                } else if at == ITEMS.len() + LOGS {
+                    assert_eq!(about, ABOUT_LOGS.map(tr));
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG.map(tr));
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
@@ -4867,8 +4959,9 @@ mod tests {
         assert_eq!(tr(ACTIONS[RESET]), "RESET ALL TO PLAY DEFAULTS");
         assert_eq!(tr(ACTIONS[EXPORT]), "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
         assert_eq!(tr(ACTIONS[IMPORT]), "IMPORT SAVE (PICK FROM SAVES)");
+        assert_eq!(tr(ACTIONS[LOGS]), "ZIP LOGS FOR A BUG REPORT");
         let pick = [PICK_TITLE, PICK_HINT, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
-        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&pick).chain(&[CONFIRM_CLEAR]).map(|line| menu_text(line)) {
+        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&ABOUT_LOGS).chain(&pick).chain(&[CONFIRM_CLEAR, ZIPPING_LOGS, ZIPPED_LOGS, NO_LOGS_FOUND, "ZIP FAILED: A LOG OR FOLDER IS GONE"]).map(|line| menu_text(line)) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(drawable(line), "{line}");
         }
@@ -5770,6 +5863,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "Y = F\nSensitivity = 0.135\nLB = Tab\n");
         assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_zip_note_says_how_it_went() {
+        use std::io::{Error, ErrorKind};
+        let ok = Ok((PathBuf::from("a.zip"), vec!["x.log".to_owned()]));
+        assert_eq!(zip_note(&ok), (ZIPPED_LOGS.to_owned(), true));
+        let empty = Ok((PathBuf::from("a.zip"), Vec::new()));
+        assert_eq!(zip_note(&empty), (NO_LOGS_FOUND.to_owned(), false));
+        assert_eq!(zip_note(&Err(Error::new(ErrorKind::NotFound, "no logs found"))), (NO_LOGS_FOUND.to_owned(), false));
+        for (kind, text) in [(ErrorKind::PermissionDenied, "ZIP FAILED: ACCESS DENIED"), (ErrorKind::NotFound, "ZIP FAILED: A LOG OR FOLDER IS GONE"), (ErrorKind::Other, "ZIP FAILED: SEE THE LOG FILE")] {
+            let (note, show) = zip_note(&Err(Error::new(kind, "x")));
+            assert_eq!((note.as_str(), show), (text, false));
+            assert!(note.len() <= COLUMNS as usize && drawable(&note));
+        }
     }
 
     /// The scales the box is checked at: the override's least, where the box stops getting

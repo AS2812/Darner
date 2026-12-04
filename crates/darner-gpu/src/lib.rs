@@ -42,6 +42,24 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// Without diagnostics the timing wrappers of [`copystat`] just run the call.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+mod copystat {
+    #[inline(always)]
+    pub(crate) fn create<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn copied<R>(_descs: u64, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn submit_delay() {}
+}
 
 /// mimalloc instead of the Windows heap: our threads make and free many
 /// small blocks a frame (lists, steps, tables). Diagnostics builds count
@@ -270,10 +288,12 @@ mod residency;
 #[cfg(windows)]
 mod ramtrim;
 mod fetchmem;
+pub mod log_zip;
 mod memguard;
 mod compilemem;
 pub mod resource;
 pub mod save_share;
+mod zip;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
