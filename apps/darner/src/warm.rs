@@ -407,6 +407,40 @@ fn mark_fingerprint(base: &str, program: &str, card: &str, shared: bool) -> Stri
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// Whether the progress line for `n` finished is due: the first one, then after two
+/// seconds or a hundredth of `total` (at least one) since the last line printed, whichever
+/// comes first. The preload's window reads these lines; every 250 or 500 pipelines left it
+/// with no sign of life through the slow ones.
+fn progress_due(n: usize, last_n: usize, total: usize, since_last: Duration) -> bool {
+    n > last_n && (last_n == 0 || since_last >= Duration::from_secs(2) || n - last_n >= (total / 100).max(1))
+}
+
+/// Decides, across the library workers, when the next `N of M in the library` line is printed.
+struct Throttle {
+    began: Instant,
+    total: usize,
+    /// The count and the time (ms since `began`) of the last line.
+    last: Mutex<(usize, u64)>,
+}
+
+impl Throttle {
+    fn new(began: Instant, total: usize) -> Self {
+        Self { began, total, last: Mutex::new((0, 0)) }
+    }
+
+    /// Prints the line for `n` if it is due.
+    fn line(&self, n: usize) {
+        let now = self.began.elapsed();
+        let mut last = lock(&self.last);
+        let since = now.saturating_sub(Duration::from_millis(last.1));
+        if progress_due(n, last.0, self.total, since) {
+            *last = (n, now.as_millis() as u64);
+            drop(last);
+            println!("{n} of {} in the library, {:.0} s", self.total, now.as_secs_f64());
+        }
+    }
+}
+
 /// Makes the host pipelines of `made` (the workers' driver cache has them) in this process,
 /// so that each is stored in the game's host pipeline library, and saves it. Each is marked
 /// done after a save that has it, so an interrupted pass keeps its marks true.
@@ -430,6 +464,7 @@ fn fill_library(
         .unwrap_or(THREADS)
         .clamp(1, 16);
     let (count, stored) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let throttle = Throttle::new(began, made.len());
     let pending = Mutex::new(Vec::<usize>::new());
     let flush = || {
         // Taken before the save: everything in the list was stored before it was put there.
@@ -444,7 +479,7 @@ fn fill_library(
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
-            let (count, stored, pending, flush) = (&count, &stored, &pending, &flush);
+            let (count, stored, pending, flush, throttle) = (&count, &stored, &pending, &flush, &throttle);
             spawn_library_worker(s, t, move || {
                 let mut last = None;
                 known::make(dir, &these, |n, came| match came {
@@ -455,9 +490,7 @@ fn fill_library(
                             lock(pending).push(n);
                         }
                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;
-                        if c.is_multiple_of(250) {
-                            println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
-                        }
+                        throttle.line(c);
                         if c.is_multiple_of(SAVE_EVERY) {
                             flush();
                         }
@@ -510,7 +543,7 @@ fn spawn_library_worker<'scope, 'env>(
 /// whole file (1 to 2 GB once warm) however few pipelines were added, so a time bounds the
 /// writing, where a count would write the same file more often through the quick pipelines.
 /// Anything that is not a whole number of seconds, and 0, is off; less than 30 is 30.
-fn save_every_from(value: Option<&str>) -> Option<Duration> {
+pub(crate) fn save_every_from(value: Option<&str>) -> Option<Duration> {
     const LEAST_S: u64 = 30;
     let s: u64 = value?.trim().parse().ok()?;
     (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
@@ -568,13 +601,15 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    println!("opening the pipeline library");
     let began = Instant::now();
+    let throttle = Throttle::new(began, all.len());
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (alive, save_every) = (AtomicUsize::new(0), save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()));
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir, alive) = (&count, &made, all.len(), &dir, &alive);
+            let (count, made, dir, alive, throttle) = (&count, &made, &dir, &alive, &throttle);
             alive.fetch_add(1, Ordering::AcqRel);
             spawn_library_worker(s, t, move || {
                 let _gone = WorkerGone(alive);
@@ -582,9 +617,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(500) {
-                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
-                    }
+                    throttle.line(n);
                 });
             })?;
         }
@@ -597,6 +630,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         }
         Ok(())
     })?;
+    println!("saving the pipeline library");
     known::keep_preloaded_library().context("saving the preloaded host pipeline library")?;
     println!(
         "{} of {} in the pipeline library in {:.0} s",
@@ -756,6 +790,24 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn a_progress_line_is_due_by_time_or_by_a_hundredth_whichever_comes_first() {
+        use super::progress_due as due;
+        let (quick, slow) = (Duration::from_millis(100), Duration::from_secs(2));
+        // the first one at once
+        assert!(due(1, 0, 5000, Duration::ZERO));
+        // nothing new: nothing to say
+        assert!(!due(10, 10, 5000, slow));
+        // 5000 pipelines: a hundredth is 50
+        assert!(!due(59, 10, 5000, quick));
+        assert!(due(60, 10, 5000, quick));
+        // or two seconds, even for one pipeline
+        assert!(!due(11, 10, 5000, Duration::from_millis(1999)));
+        assert!(due(11, 10, 5000, slow));
+        // a short list: every pipeline
+        assert!(due(4, 3, 40, Duration::ZERO));
+    }
 
     #[test]
     fn save_every_is_off_unless_seconds() {
