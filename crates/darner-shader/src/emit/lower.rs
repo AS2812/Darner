@@ -5837,7 +5837,7 @@ impl<'a> Lower<'a> {
             // not fit linked either, the template itself is what the host
             // gets (drivers take it; the validator does not).
             // Experiment (`DARNER_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("DARNER_MESH_OUTPUT_STRICT").is_some() {
+            if !fits(mesh) && std::env::var_os("DARNER_MESH_OUTPUT_STRICT").is_some_and(|v| v == "1") {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -15024,13 +15024,14 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: only with `DARNER_STRICT_JOINS` set (the offline pack
+        // shortcut: only with `DARNER_STRICT_JOINS=1` (the offline pack
         // listing sets it to count them): 40 programs that translate today
         // stop by name with it (vehicle paint pixel shaders at "the first
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("DARNER_STRICT_JOINS").is_some());
+        let strict =
+            *STRICT.get_or_init(|| std::env::var_os("DARNER_STRICT_JOINS").is_some_and(|v| v == "1"));
         // A folded program (`crate::fold`) reads its EXEC pair as a number wherever the console
         // reads a first lane (`s_cmp_lg_u32 E.lo, 0`: which half holds the first lane). Where
         // that pair comes through a join that only a loop header's join reads, the zero above
