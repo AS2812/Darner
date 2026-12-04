@@ -375,17 +375,17 @@ $settings.DARNER_MENU_ARGS = "-Exe `$env:DARNER_MENU_EXE -Build $Build$(if ($Fra
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
 $darner = Join-Path $repo "target\$Build\darner.exe"
-if (-not (Test-Path $darner)) {
+if (-not (Test-Path -LiteralPath $darner -PathType Leaf)) {
     # Not built yet: built here, once.
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host ((Get-DarnerText 'launcher.build.rust_missing') -f $darner); exit 1 }
     Write-Host (Get-DarnerText 'launcher.build.building')
-    Push-Location $repo
+    Push-Location -LiteralPath $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p darner --features diagnostics }
         elseif ($Build -eq 'fast') { cargo build --locked --profile fast -p darner }
         else { cargo build --release --locked -p darner }
     } finally { Pop-Location }
-    if (-not (Test-Path $darner)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $darner); exit 1 }
+    if (-not (Test-Path -LiteralPath $darner -PathType Leaf)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $darner); exit 1 }
 }
 if ($Build -eq 'fast') {
     # Said at every start, so a frame rate or a report from this build is not taken for a release build's.
@@ -462,7 +462,7 @@ $log = Join-Path $logs ('darner-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
-Push-Location $repo   # darner.toml is read from here
+Push-Location -LiteralPath $repo   # darner.toml is read from here
 try {
     if ($clearShaders) {
         & $darner clear-shaders 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# clear-shaders: $line"); $line }
