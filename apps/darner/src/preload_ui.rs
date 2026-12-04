@@ -276,6 +276,44 @@ fn log_path() -> Option<std::path::PathBuf> {
     Some(logs.join(format!("{PREFIX}{}-{}.log", crate::play::stamp(now), std::process::id())))
 }
 
+/// True for a stderr line the child's logger wrote (a timestamp first, maybe after colour
+/// codes, or its `[log]` note): the child's own log file already has it. Anything else is
+/// plain output (`Error: ...`, `Caused by:`, a panic message) that only this side can add.
+fn is_logged_by_child(line: &str) -> bool {
+    let mut s = line;
+    // Colour codes (`ESC [ ... m`) the console layer adds on a pipe.
+    while let Some(rest) = s.strip_prefix('\u{1b}') {
+        match rest.find('m') {
+            Some(end) => s = &rest[end + 1..],
+            None => break,
+        }
+    }
+    let s = s.trim_start();
+    let b = s.as_bytes();
+    let stamp = b.len() > 11
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'T';
+    stamp || s.starts_with("[log] ")
+}
+
+/// Reads the child's stderr line by line: each line goes to `echo` (the console and the
+/// progress), and the plain ones, once, to the log file.
+fn read_stderr(err: impl std::io::Read, mut file: Option<std::fs::File>, mut echo: impl FnMut(&str)) {
+    use std::io::Write;
+    for line in BufReader::new(err).lines().map_while(Result::ok) {
+        echo(&line);
+        if !is_logged_by_child(&line)
+            && let Some(file) = file.as_mut()
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
 /// Runs the preload of `folder` with `program` and shows its window until it ends or the
 /// player chooses. Without a window (none could be made) it runs to its end as before.
 pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
@@ -311,12 +349,14 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
             ENDED.store(true, Ordering::Relaxed);
         })
     });
+    // The stdout thread owns `file`; the stderr thread appends through its own handle.
+    let err_file = log.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let err_reader = child.stderr.take().map(|err| {
         std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
+            read_stderr(err, err_file, |line| {
                 eprintln!("{line}");
-                note(&line, &mut PROGRESS.lock().unwrap_or_else(|e| e.into_inner()));
-            }
+                note(line, &mut PROGRESS.lock().unwrap_or_else(|e| e.into_inner()));
+            })
         })
     });
     window::show();
@@ -631,6 +671,30 @@ mod tests {
             note(line, &mut p);
         }
         p
+    }
+
+    #[test]
+    fn the_childs_plain_error_lines_reach_the_log_once_and_its_logged_lines_do_not_repeat() {
+        let path = std::env::temp_dir().join(format!("darner-preload-ui-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "2026-12-04T10:00:00.000000Z  INFO darner: hello\n").unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let err = "2026-12-04T10:00:00.000000Z  INFO darner: hello\n\
+                   \x1b[2m2026-12-04T10:00:01Z\x1b[0m  WARN x: y\n\
+                   Error: creating C:/cache/shaders\n\
+                   \n\
+                   Caused by:\n    \
+                   Cannot create a file when that file already exists. (os error 183)\n";
+        let mut echoed = 0;
+        read_stderr(err.as_bytes(), Some(file), |_| echoed += 1);
+        assert_eq!(echoed, 6);
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(log.matches("Error: creating C:/cache/shaders").count(), 1);
+        assert_eq!(log.matches("(os error 183)").count(), 1);
+        assert_eq!(log.matches("Caused by:").count(), 1);
+        assert_eq!(log.matches("INFO darner: hello").count(), 1);
+        assert_eq!(log.matches("WARN x: y").count(), 0);
     }
 
     #[test]
