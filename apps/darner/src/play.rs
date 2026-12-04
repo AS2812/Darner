@@ -1603,13 +1603,32 @@ fn tag_name(json: &str) -> Option<&str> {
     Some(&rest[..rest.find('"')?])
 }
 
+/// Whether `DARNER_UPDATE_CHECK=0` turns the update check off: `--set` first, then the settings
+/// file (darner-settings.txt), then the environment. The check runs in `play` itself, which
+/// gets the settings file's switches only when it starts the title, so the environment alone
+/// missed a `DARNER_UPDATE_CHECK=0` written there.
+fn update_check_off(menu: &[(String, String)], more: &[String]) -> bool {
+    const NAME: &str = "DARNER_UPDATE_CHECK";
+    let set = more
+        .iter()
+        .map(|m| darner_core::renamed::new_names(m))
+        .filter_map(|m| {
+            let (k, v) = m.split_once('=')?;
+            (k.trim() == NAME).then(|| v.trim().to_owned())
+        })
+        .next_back();
+    let saved = menu.iter().rev().find(|(k, _)| k == NAME).map(|(_, v)| v.trim().to_owned());
+    let value = set.or(saved).or_else(|| std::env::var(NAME).ok());
+    value.is_some_and(|v| v.trim() == "0")
+}
+
 /// Looks up the newest release in the background while the game starts, and when it is
 /// newer than this build says so in the console and at the top of the picture (the start
 /// notice is put together at the first frame, long after the answer comes). One small
 /// request for the release's name, with Windows' own curl.exe and a 5 s limit; nothing is
 /// downloaded or sent but the request. `DARNER_UPDATE_CHECK=0` turns it off.
-fn check_for_update() {
-    if std::env::var("DARNER_UPDATE_CHECK").is_ok_and(|v| v.trim() == "0") || release_of(darner_hle::start_notice::BUILD).is_none() {
+fn check_for_update(off: bool) {
+    if off || release_of(darner_hle::start_notice::BUILD).is_none() {
         return;
     }
     std::thread::spawn(|| {
@@ -2400,7 +2419,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
-    check_for_update();
     if let Some((ram, files)) = darner_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
     {
@@ -2416,6 +2434,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     #[cfg(windows)]
     offer_auto_detect(&home);
     let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // After the settings file is read: its `DARNER_UPDATE_CHECK=0` (and `--set`'s) count too.
+    check_for_update(update_check_off(&menu, &o.more));
     // Safe start: Shift held while starting leaves the saved picture choices out of this
     // start (the file is not changed), so a choice the PC cannot run (4K with hardware
     // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
@@ -2790,6 +2810,19 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_update_check_follows_the_settings_file_and_set() {
+        let menu = |text: &str| super::parse_menu(text);
+        let more = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        if std::env::var_os("DARNER_UPDATE_CHECK").is_none() {
+            assert!(!super::update_check_off(&menu(""), &more(&[])));
+        }
+        assert!(super::update_check_off(&menu("DARNER_UPDATE_CHECK=0\r\n"), &more(&[])));
+        assert!(super::update_check_off(&menu(""), &more(&["DARNER_UPDATE_CHECK=0"])));
+        assert!(!super::update_check_off(&menu("DARNER_UPDATE_CHECK=0\r\n"), &more(&["DARNER_UPDATE_CHECK=1"])));
+        assert!(super::update_check_off(&menu("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=0\r\n"), &more(&[])));
+    }
 
     /// The ten newest logs are kept whatever name they were written under,
     /// and other files are left alone.
