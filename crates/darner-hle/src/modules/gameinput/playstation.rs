@@ -330,7 +330,7 @@ const APPLY_RVA: usize = 0xc16250;
 const APPLY_SLOT_RVA: usize = 0x65f1cf0;
 /// Upper bound on the mapped image, for validating pointers the title passes.
 #[cfg(windows)]
-pub(super) const IMAGE_MAX: usize = 0xb06c200;
+const IMAGE_MAX: usize = 0xb06c200;
 
 /// The light bar colour the title's own effects asked for last (target 4 of
 /// its effect objects: type 1 sets the colour from the bytes at +0x10, type 2
@@ -370,6 +370,10 @@ pub(super) fn install_hook() {
     let Some(base) = crate::runtime::main_image() else {
         return;
     };
+    let size = crate::runtime::image_size(base);
+    if APPLY_SLOT_RVA + std::mem::size_of::<usize>() > size {
+        return;
+    }
     let slot = (base + APPLY_SLOT_RVA) as *mut usize;
     let original = base + APPLY_RVA;
     // SAFETY: the slot is in the mapped image's read-only data.
@@ -405,11 +409,11 @@ pub(super) fn install_hook() {
     ORIGINAL.store(original, std::sync::atomic::Ordering::Release);
     tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
     let log = std::env::var_os("DARNER_PAD_EFFECTS_LOG").is_some_and(|v| v == "1");
-    // SAFETY: `base` is the mapped title image (`IMAGE_MAX` bytes) and title
+    // SAFETY: `base` is the mapped title image (`size` bytes) and title
     // code is not running yet.
     unsafe {
-        darner_loader::vehicle_notch::install(base, IMAGE_MAX, log);
-        darner_loader::ps5_rumble::install(base, IMAGE_MAX);
+        darner_loader::vehicle_notch::install(base, size, log);
+        darner_loader::ps5_rumble::install(base, size);
     }
 }
 

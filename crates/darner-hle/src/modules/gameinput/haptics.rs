@@ -575,7 +575,7 @@ pub(super) fn install() {
         return;
     };
     // SAFETY: called while the HLE modules are set up, before the title runs.
-    unsafe { apply_asked(base, super::playstation::IMAGE_MAX) };
+    unsafe { apply_asked(base, crate::runtime::image_size(base)) };
 }
 
 #[cfg(test)]
