@@ -86,6 +86,45 @@ class FrameCsvCoverage(unittest.TestCase):
                 self.assertEqual(run.returncode, status, run.stderr)
                 self.assertEqual(run.stdout.count(f"host_rows_missing={missing}  rows_lost={writer}  timing_breaks=0"), 2)
 
+    def test_tied_end_rows_and_crossing_ranges(self):
+        # Rows exactly at the right endpoint are inside, including a repeat;
+        # a later record after that endpoint is outside.
+        cases = (
+            (
+                "tied right endpoint",
+                HEADER + "1,1,100,10,0\n2,2,110,10,0\n3,4,110,0,1\n",
+                10,
+                1,
+                "complete_frames=1  host_rows_missing=1  rows_lost=1  timing_breaks=0",
+            ),
+            (
+                "later record after the endpoint",
+                HEADER + "1,1,100,10,0\n2,2,110,10,0\n4,4,120,10,1\n",
+                10,
+                0,
+                "complete_frames=1  host_rows_missing=0  rows_lost=0  timing_breaks=0",
+            ),
+            (
+                "tied left endpoint",
+                HEADER + "1,1,100,0,0\n3,3,100,0,1\n4,4,110,10,0\n",
+                10,
+                0,
+                "complete_frames=1  host_rows_missing=0  rows_lost=0  timing_breaks=0",
+            ),
+            (
+                "gap crossing the right endpoint",
+                HEADER + "1,1,100,10,0\n2,2,110,10,0\n4,4,130,10,1\n",
+                15,
+                1,
+                "complete_frames=1  host_rows_missing=0..1  rows_lost=0..1  timing_breaks=0",
+            ),
+        )
+        for name, csv_text, duration, status, summary in cases:
+            with self.subTest(case=name):
+                run = self.compare(csv_text, csv_text, 100, 100, duration)
+                self.assertEqual(run.returncode, status, run.stderr)
+                self.assertEqual(run.stdout.count(summary), 2)
+
     def test_invalid_inputs_explain_the_error(self):
         for b, duration, message in (
             ("elapsed_ms\n100\n", 40, "missing required column frame_ms"),

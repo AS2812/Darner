@@ -119,7 +119,9 @@ def summarize(label, rows, start, end):
                         kind = "uncovered" if frame_start > previous.end else "overlapping"
                         first_break = f"{kind}_ms=[{ms(left)}, {ms(right)}]"
 
-        if row.end <= start or previous.end >= end:
+        # Loss deltas on rows tied at the end still belong to the window.
+        # Once the end is reached, a row with a later timestamp is outside.
+        if row.end <= start or (previous.end >= end and row.end > end):
             continue
         if row.duration > 0 and start <= frame_start and row.end <= end:
             frames += 1
@@ -143,6 +145,8 @@ def main():
         "Times are elapsed milliseconds. Align the same event in A and B with their "
         "respective start times. Only positive frame intervals wholly inside the common "
         "window count. The first and last recorded timestamps bound each file. "
+        "Loss checks exclude deltas on rows at the start and include deltas on every "
+        "row at the end, even when several rows share that timestamp. "
         "For host_row (formerly frame) gaps and rows_lost deltas, a range gives "
         "the definite and possible in-window counts. A consecutive-row timing "
         "break beyond 1 microsecond matters only where it intersects the common window. "
