@@ -439,8 +439,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     Ok(shader)
 }
 
-/// The cache entry's converter: the build and the container in, the
-/// encoded translation out, retaining the shader for the caller.
+/// Encodes the translated container, retaining the shader for the caller.
 struct Translate<F> {
     translate: F,
     produced: Mutex<Option<HostShader>>,
@@ -455,7 +454,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         let encoded = encode(&shader);
         *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
         Ok(encoded)
@@ -468,12 +467,11 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
     };
-    let key = CacheKey::new(&converter, &input);
+    let key = CacheKey::from_parts(&converter, &[build, container]);
     let path = cache.path_for(&key);
     if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
         if !darner_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&darner_shader::emit::SLOT_SAMPLED) {
@@ -490,7 +488,7 @@ fn cached(
         }
     }
 
-    let published = cache.convert_and_store(&key, &converter, &input);
+    let published = cache.convert_and_store(&key, &converter, container);
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
         match published {
@@ -871,13 +869,32 @@ mod tests {
     }
 
     #[test]
+    fn reads_shader_cache_entries_written_with_concatenated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = [0x5a; 2048];
+        let translate = |_: &[u8]| -> Result<HostShader, String> {
+            panic!("an existing entry should not be translated");
+        };
+        let converter = Translate { translate, produced: Mutex::new(None) };
+        let legacy_input = [&build[..], &container[..]].concat();
+        let path = cache.path_for(&CacheKey::new(&converter, &legacy_input));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, encode(&shader())).unwrap();
+
+        assert_eq!(cached(&cache, &build, &container, translate), Ok(shader()));
+    }
+
+    #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let build = [7u8; 32];
         let container = b"a console container".as_slice();
         let runs = AtomicU64::new(0);
-        let translate = |_: &[u8]| {
+        let translate = |input: &[u8]| {
+            assert_eq!(input, container);
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
