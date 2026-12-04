@@ -461,6 +461,13 @@ pub(super) fn install_hook() {
     };
     ORIGINAL.store(original, std::sync::atomic::Ordering::Release);
     tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
+    let log = std::env::var_os("DARNER_PAD_EFFECTS_LOG").is_some_and(|v| v == "1");
+    // SAFETY: `base` is the mapped title image (`IMAGE_MAX` bytes) and title
+    // code is not running yet.
+    unsafe {
+        darner_loader::vehicle_notch::install(base, IMAGE_MAX, log);
+        darner_loader::ps5_rumble::install(base, IMAGE_MAX);
+    }
 }
 
 #[cfg(windows)]
@@ -472,6 +479,7 @@ unsafe extern "system" fn apply_hook(
     list: *const std::ffi::c_void,
 ) -> u8 {
     use std::sync::atomic::Ordering;
+    darner_loader::vehicle_notch::set_pad(pad as usize);
     let original = ORIGINAL.load(Ordering::Acquire);
     if original == 0 {
         return 0;
