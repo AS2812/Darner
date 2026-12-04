@@ -3524,6 +3524,8 @@ impl State {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::RootTables, 1);
             if let Some((a, s)) = &shadow {
                 // SAFETY: a live buffer.
                 let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -3594,6 +3596,8 @@ impl State {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::RootTables, 1);
             match &shadow {
                 Some((a, s)) => {
                     // SAFETY: a live buffer.
@@ -6483,6 +6487,24 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
+        {
+            let started = std::time::Instant::now();
+            let made = self.tables_inner(list, plan, compute);
+            crate::copystat::add(crate::copystat::C::TablesCalls, 1);
+            crate::copystat::add(crate::copystat::C::TablesNs, started.elapsed().as_nanos() as u64);
+            made
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        self.tables_inner(list, plan, compute)
+    }
+
+    fn tables_inner(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        compute: bool,
+    ) -> Few<(u8, u32), 16> {
+        #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -6561,6 +6583,8 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            #[cfg(feature = "diagnostics")]
+            let hash_started = std::time::Instant::now();
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -6570,6 +6594,11 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::HashNs, hash_started.elapsed().as_nanos() as u64);
+                crate::copystat::add(crate::copystat::C::HashRecords, u64::from(n));
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = ReadyReader {
                 plan: std::ptr::from_ref(plan) as usize,
@@ -6592,6 +6621,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.key", &mut mark);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TableHits, 1);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -6636,6 +6667,8 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TableMisses, 1);
             let fast_lv = crate::descriptor::host::fast_list_views();
             let use_slab = fast_lv && !shared_tables();
             let mut from_slab = false;
@@ -6757,6 +6790,11 @@ impl State {
                 crate::host::settle();
             }
             let list_epoch = list.epoch();
+            #[cfg(feature = "diagnostics")]
+            let fill_started = {
+                crate::copystat::fill_begin();
+                std::time::Instant::now()
+            };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6779,15 +6817,19 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some((mut listed, buf_copy)) = host.make_listed_batched(
-                        recording,
-                        list_epoch,
-                        TESTED_DEPTH.get().0,
-                        words,
-                        index,
-                        &mut copy_batch,
-                    )
+                    && let Some((mut listed, buf_copy)) = crate::copystat::listed(|| {
+                        host.make_listed_batched(
+                            recording,
+                            list_epoch,
+                            TESTED_DEPTH.get().0,
+                            words,
+                            index,
+                            &mut copy_batch,
+                        )
+                    })
                 {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::ListedHits, 1);
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -6860,6 +6902,8 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::CreateViews, 1);
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
@@ -6872,6 +6916,8 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::CreateViews, 1);
                         let made = host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -6908,6 +6954,13 @@ impl State {
                 }
             }
             copy_batch.flush();
+            #[cfg(feature = "diagnostics")]
+            {
+                let fill_ns = fill_started.elapsed().as_nanos() as u64;
+                crate::copystat::add(crate::copystat::C::FillNs, fill_ns);
+                crate::copystat::fill_end(fill_ns);
+                crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));
+            }
             if shared_tables() && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
