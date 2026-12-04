@@ -4701,6 +4701,11 @@ mod tests {
             menu.restart(Then::Preload);
             panic!("restart returned: {}", menu.note);
         }
+        // Wine's powershell.exe is a stub that runs no script, so the
+        // restarted launcher never writes its result.
+        if crate::resource::on_wine() {
+            return;
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let original = tmp.path().join("Launcher 雪");
