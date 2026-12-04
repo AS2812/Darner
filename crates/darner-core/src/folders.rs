@@ -258,6 +258,17 @@ fn is_empty_dir(p: &Path) -> bool {
     std::fs::read_dir(p).map_or(true, |mut d| d.next().is_none())
 }
 
+/// Copy on the destination volume and publish the completed directory in one rename.
+fn copy_cache(from: &Path, to: &Path) -> io::Result<()> {
+    let parent = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if crate::policy::is_within(parent, from).map_err(io::Error::other)? {
+        return Err(io::Error::other("the new cache's parent is inside the old cache"));
+    }
+    let staging = tempfile::tempdir_in(parent)?;
+    copy_tree(from, staging.path(), &mut |src, dst| fs::copy(src, dst).map(|_| ()))?;
+    fs::rename(staging.path(), to)
+}
+
 /// Moves the shader cache: renamed on the same drive, else copied, then the old one deleted
 /// (it is ours and made again when missing). A new folder that already holds a cache is used
 /// as it is and the old one kept.
@@ -282,7 +293,7 @@ fn move_cache(from: &Path, to: &Path) -> String {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     println!("Shader cache: copying {} to {} (other drive, this can take a few minutes) ...", from.display(), to.display());
-    match copy_tree(from, to, &mut |src, dst| fs::copy(src, dst).map(|_| ())) {
+    match copy_cache(from, to) {
         Ok(()) => match std::fs::remove_dir_all(from) {
             Ok(()) => format!("Shader cache: moved to {}.", to.display()),
             Err(e) => format!("Shader cache: copied to {}; the old one at {} could not all be deleted ({e}).", to.display(), from.display()),
@@ -308,6 +319,31 @@ mod tests {
         assert!(same(Path::new(r"D:\Darner\"), Path::new(r"d:\darner")));
         assert!(nested(Path::new(r"D:\darner"), Path::new(r"D:\darner\cache")));
         assert!(!nested(Path::new(r"D:\darner"), Path::new(r"D:\darner-cache")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_cache_copy_keeps_the_source_and_hides_the_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("old");
+        let to = root.path().join("new");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("a-readable.bin"), "first").unwrap();
+        let locked = from.join("b-locked.bin");
+        fs::write(&locked, "second").unwrap();
+
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+        assert!(copy_cache(&from, &to).is_err());
+        assert!(!to.exists());
+        assert_eq!(fs::read_to_string(from.join("a-readable.bin")).unwrap(), "first");
+
+        drop(held);
+        copy_cache(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(to.join("a-readable.bin")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(to.join("b-locked.bin")).unwrap(), "second");
+        assert!(from.is_dir());
     }
 
     #[test]
