@@ -254,7 +254,19 @@ mod tests {
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
     fn repository_passes_policy() {
+        if under_wine() {
+            eprintln!("skipping: git is not on the path inside Wine");
+            return;
+        }
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    /// Whether this Windows build runs under Wine, whose ntdll.dll exports
+    /// `wine_get_version` (xtask has no Windows bindings to ask it directly).
+    fn under_wine() -> bool {
+        cfg!(windows)
+            && std::fs::read(r"C:\windows\system32\ntdll.dll")
+                .is_ok_and(|ntdll| ntdll.windows(16).any(|name| name == b"wine_get_version"))
     }
 
     #[test]

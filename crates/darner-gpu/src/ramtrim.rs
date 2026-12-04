@@ -918,10 +918,12 @@ mod tests {
             for i in 0..len {
                 *at.add(i) = (i * 7) as u8;
             }
-            // Page 3 locked: left in.
+            // Page 3 locked: left in. Wine's VirtualLock keeps no lock the
+            // working set reports, so there every page may be taken.
             assert!(VirtualLock(at.add(3 * PAGE).cast(), PAGE) != 0);
             let taken = take_range(at as usize, len, &mut info);
-            assert!(taken > 0 && taken <= (len - PAGE) as u64, "{taken}");
+            let most = if crate::resource::on_wine() { len } else { len - PAGE };
+            assert!(taken > 0 && taken <= most as u64, "{taken}");
             assert!(VirtualUnlock(at.add(3 * PAGE).cast(), PAGE) != 0, "the locked page stayed locked");
             // Every page written still reported by write watching.
             let mut found = vec![std::ptr::null_mut(); 64];

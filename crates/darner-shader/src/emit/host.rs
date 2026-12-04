@@ -79,6 +79,23 @@ fn err(e: windows::core::Error) -> String {
 /// the game's device and DLSS take the same card, so the driver's saved
 /// pipelines are the card's that plays.
 /// None: no hardware adapter (the default device is made then).
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`), which
+/// has no WARP adapter and does not check a DXIL container's hash.
+#[cfg(test)]
+pub(crate) fn on_wine() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+    }
+    let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: ntdll is always loaded; both names are NUL-terminated.
+    unsafe {
+        let module = GetModuleHandleW(ntdll.as_ptr());
+        !module.is_null() && !GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_null()
+    }
+}
+
 pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
     // SAFETY: plain DXGI queries.
     unsafe {
