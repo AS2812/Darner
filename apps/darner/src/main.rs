@@ -10,6 +10,8 @@ mod nvprofile;
 #[cfg(windows)]
 mod play;
 #[cfg(windows)]
+mod preload_scope;
+#[cfg(windows)]
 mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;

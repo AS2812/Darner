@@ -158,7 +158,8 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     let child = Command::new(program)
         .arg("preload")
         .arg(folder)
-        .arg("--all")
+        // `--all`, or `--used` with DARNER_PRELOAD_EARLY_FIRST=1 (`preload_scope`).
+        .arg(crate::preload_scope::current_argument())
         // Its own lines in this window; the start's log is the title's.
         .env_remove("DARNER_LOG_FILE")
         .stdout(Stdio::piped())
