@@ -9,7 +9,7 @@
 #       writes none). Every run adds to the same profile, so a second scene widens it.
 #   .\scripts\pgo.ps1 use
 #       merges the profile and builds target\release\darner.exe with it. This build's last step works on one
-#       core for 45 to 70 minutes (the plain release build takes about six). If it is done in minutes, the
+#       core for 45 to 70 minutes (the plain release build takes 10-15). If it is done in minutes, the
 #       profile did not apply.
 #
 # scripts\build-darner.ps1 -Build fullrelease does all three in target\pgo, over two starts: the first is the

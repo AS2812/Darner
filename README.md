@@ -292,10 +292,10 @@ does not start the previous `darner.exe`.
 
 The build script runs a 'fast' build unless told otherwise. It uses every
 core on your machine, and skips optimising the whole program as one unit. This
-takes roughly 3 minutes from an empty build, instead of more than 10 minutes
-for a release build. The fast build may run slightly slower than a release
-build, so ensure that you run any performance checks against a release
-build.
+takes roughly 3 minutes from an empty build, instead of 10-15 minutes
+for a release build. The fast build will run slightly
+slower than a release build, so ensure that you do not run any performance
+checks against a fast build, only release (or fullrelease)
 
 There is a reminder for this displayed at the start of a build, to avoid
 confusion and mismatched performance tests.
@@ -304,12 +304,13 @@ confusion and mismatched performance tests.
 This is not a release build: This is a fast build (target/fast), which makes
 compiling much faster, at the cost of a slight performance penalty. If you are
 testing performance, or creating a release build, generate a fully optimized
-build using the -Build release parameter (At least 10-15 mins)
+build using the -Build release parameter (10-15 minutes).
+If this is a release for public consumption, use the 'fullrelease' build type,
+which can take over 1 hour to run
 ```
 
 The release build optimises the whole program as one unit, on one core at
-the end, which takes about 11 minutes on a 48-thread PC, most of it required
-after any change.
+the end, which takes 10-15 minutes, most of it required after any change.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build release
@@ -326,21 +327,65 @@ they share the shader cache. The script runs the build's command at every
 start, so it is never out of date.
 `PLAY_FRAMEGEN.cmd` and `PLAY_FACES_FIX.cmd` still use the release build.
 
-`-Build fullrelease` is the release build laid out by how the game actually
-runs (profile-guided optimisation, `scripts\pgo.ps1`). It takes two starts:
+The fullrelease build is the release build laid out by how the game actually
+runs (profile-guided optimisation, `scripts\pgo.ps1`): the completely
+optimised build, for releases for public consumption. It is not needed for
+anything else: use the release build for performance testing, and the fast
+build for normal development.
 
-1. The first builds an instrumented exe (as long as a release build) and
-   plays it. It runs much slower while it counts which code runs. Play as
-   usual: the game closes by itself 300 seconds after the world is first
-   drawn and writes the profile (`-More DARNER_EXIT_AFTER_WORLD_S=600` for a
-   longer run). Closing the window yourself records nothing, and the next
-   start is this step again.
-2. The next start builds the optimised exe from that profile, which takes 45
-   to 70 minutes on one core, then plays. Later starts rebuild only after a
-   change, but any change in the code costs that build again.
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build fullrelease
+```
 
-The profile stays usable after small code changes, not after large ones:
-delete `target\pgo-data` to record a new one at the next start.
+Each start with it displays a reminder before building:
+
+```
+This is a fullrelease build (target/pgo): it generates a completely optimized
+build, laid out by how the game runs (profile-guided optimization), for releases
+for public consumption. It takes a long time: an instrumented build and a recorded
+run first, then a build that can take over 1 hour. For performance testing, use
+a release build (-Build release, 10-15 minutes); for normal development, use
+the fast build (the default, no -Build).
+```
+
+It needs `llvm-profdata` from Rust's `llvm-tools`. The script installs them
+(`rustup component add llvm-tools`) if they are missing, before it builds
+anything.
+
+It takes two starts:
+
+1. **Recording the profile.** The first start builds an instrumented exe (as
+   long as a release build) and plays it. It runs much slower while it
+   counts which code runs. Play as usual and leave the window open: the game
+   closes by itself 300 seconds after the world is first drawn, and writes
+   the profile (`-More DARNER_EXIT_AFTER_WORLD_S=600` for a longer run). The
+   timer starts in the world, not at the start: loading takes a few minutes
+   longer with this build, so the whole run is about 8 minutes. The console
+   counts down in red (`scheduled exit in 270 s`, every 30 seconds, then each
+   of the last 10), and says at the end whether the profile was recorded.
+   Closing the window yourself records nothing, and the next start is this
+   step again.
+2. **Building with it.** The next start builds the optimised exe from that
+   profile, which can take over 1 hour (most of it on one core), then plays.
+   Later starts rebuild only after a change, but any change in the code costs
+   that build again.
+
+Before stage 2 the script displays a warning about this: if the build prints
+warnings like
+
+```
+warning: darner_gpu.450927a4375bea24-cgu.0: function control flow change detected (hash mismatch) _RNvMs14_NtCs5VtuJltvCRY_10darner_gpu4hostNtB6_5Meter5frame Hash = 236715437904150063 up to 3497485 count discarded
+```
+
+the code changed on disk since stage 1 recorded the profile, and those
+functions are built without it. Start it again with `-Rebuild`
+(`-Build fullrelease -Rebuild`): that deletes the profile (`target\pgo-data`)
+and the exe, and runs stage 1 again. The fullrelease build has its own folder
+(`target\pgo`), so it never replaces the release build or is replaced by it.
+
+`-Rebuild` works with every build: it deletes that build's `darner.exe` and
+`darner.pdb` before building (with fullrelease, the profile too). Restarts
+from the F1 menu do not pass it on.
 
 **Starting it through Steam (controller support)**
 
@@ -2293,8 +2338,9 @@ folder if you have the Streamline SDK already.
 | `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\darner\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-Build release` | the fully optimised build in `target\release` (about 11 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
-| `-Build fullrelease` | the release build with profile-guided optimisation, in `target\pgo`: the first start records a profile with an instrumented build, the next builds with it (45 to 70 minutes; see *Fast and release builds*) |
+| `-Build release` | the fully optimised build in `target\release` (10-15 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
+| `-Build fullrelease` | the release build with profile-guided optimisation, in `target\pgo`: the first start records a profile with an instrumented build, the next builds with it (over 1 hour; see *Fast and release builds*) |
+| `-Rebuild` | delete the build's `darner.exe` and `darner.pdb` before building; with `-Build fullrelease`, also the recorded profile, so stage 1 runs again (needed after "hash mismatch" warnings) |
 | `-More @{DARNER_X='1'}`, `-More DARNER_X=1` | add or override any switch (the second form where a hashtable cannot be written: PLAY_FRAMEGEN.cmd) |
 
 The script reads F1 settings from `darner-settings.txt` in `DARNER_HOME`
