@@ -1629,6 +1629,14 @@ mod tests {
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll"),
         )
         .unwrap();
+        // Wine's version.dll carries its builtin mark after the DOS header,
+        // and Wine's loader answers a file with that mark with the builtin it
+        // already has loaded. Without the mark the copy loads as a DLL of its
+        // own, as it does on Windows, which has no such mark.
+        const WINE_BUILTIN: &[u8] = b"Wine builtin DLL";
+        if bytes.get(0x40..0x40 + WINE_BUILTIN.len()) == Some(WINE_BUILTIN) {
+            bytes[0x40..0x40 + WINE_BUILTIN.len()].fill(0);
+        }
         bytes.extend_from_slice(tag);
         std::fs::write(dir.join(name), bytes).unwrap();
     }
