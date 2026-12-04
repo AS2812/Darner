@@ -643,13 +643,17 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $md.Add('- p99 frame time: ' + (Format-Number $p99) + ' ms (1 % low ' + (Format-Number $summary.low1_fps) +
             ' fps; 99th percentile of ' + $frameTimes.Count + ' frame times); p99.9 ' + (Format-Number $p999) +
             ' ms (0.1 % low ' + (Format-Number $summary.low01_fps) + ' fps)')
-        if ($fgWin.Count) {
-            $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + '; frame generation: ' +
-                (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it')
-        }
     } else {
         $md.Add('- p99 frame time: - (no frame times in the log; the frame log is on by default in diagnostics builds)')
     }
+    $telemetry = @(
+        if ($dlssWin.Count) { 'DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) }
+        if ($fgWin.Count) {
+            'frame generation: ' + (Format-Number $fgOn) + ' presents on, ' +
+                (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it'
+        }
+    )
+    if ($telemetry.Count) { $md.Add('- ' + ($telemetry -join '; ')) }
     if ($smooth) {
         $md.Add('- smoothness: ' + (Format-Number $smooth.pauses_per_min) + ' pauses (gaps over 150 ms) a minute, ' +
             (Format-Number $smooth.hitches_per_min) + ' hitches (over 50 ms and twice the median) a minute, longest gap ' +
