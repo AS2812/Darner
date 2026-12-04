@@ -98,19 +98,24 @@ impl Config {
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
         let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        // An empty path in the file means unset, as it does in the environment:
+        // the empty path is not "the default" but the process's working
+        // directory, so `cache_dir = ''` wrote the cache into whatever folder
+        // darner was started from instead of under `%LOCALAPPDATA%\darner`.
+        let file_path = |p: Option<PathBuf>| p.filter(|p| !p.as_os_str().is_empty());
         let test_titles = match env("DARNER_TEST_TITLES") {
             Some(v) if !v.is_empty() => std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect(),
-            _ => file.test_titles,
+            _ => file.test_titles.into_iter().filter(|p| !p.as_os_str().is_empty()).collect(),
         };
         let cache_dir = env_path("DARNER_CACHE_DIR")
-            .or(file.cache_dir)
+            .or_else(|| file_path(file.cache_dir))
             .map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("DARNER_DATA_DIR")
-            .or(file.data_dir)
+            .or_else(|| file_path(file.data_dir))
             .map_or_else(|| default_dir("data"), Ok)?;
-        let directory = file.physical_pages_dir.filter(|p| !p.as_os_str().is_empty());
+        let directory = file_path(file.physical_pages_dir);
         let physical_pages_dir = match env("DARNER_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
             Some(v) if v == "1" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
             Some(_) => None,
@@ -125,7 +130,7 @@ impl Config {
             );
         }
         Ok(Config {
-            game_dir: env_path("DARNER_GAME_DIR").or(file.game_dir),
+            game_dir: env_path("DARNER_GAME_DIR").or_else(|| file_path(file.game_dir)),
             physical_pages_dir,
             cache_dir,
             data_dir,
@@ -332,6 +337,30 @@ mod tests {
             error.contains("resolving") && error.contains("darner.toml"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_empty_path_in_the_file_means_unset() {
+        let resolve = |text: &str| {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            Config::resolve(file.paths, None, |_| None).unwrap()
+        };
+        let default = resolve("");
+        // `cache_dir = ''` used to be the empty path, and `Path::new("").join`
+        // put every cache file in the process's working directory.
+        let empty = resolve(
+            "[paths]\ncache_dir = ''\ndata_dir = ''\ngame_dir = ''\n\
+             physical_pages_dir = ''\ntest_titles = ['']",
+        );
+        assert_eq!(empty.cache_dir, default.cache_dir);
+        assert_eq!(empty.data_dir, default.data_dir);
+        assert_eq!(empty.game_dir, None);
+        assert_eq!(empty.physical_pages_dir, None);
+        assert!(empty.test_titles.is_empty());
+        // A path that is not empty still wins over the default.
+        let set = resolve("[paths]\ncache_dir = 'my-cache'\ndata_dir = 'my-data'");
+        assert_eq!(set.cache_dir, Path::new("my-cache"));
+        assert_eq!(set.data_dir, Path::new("my-data"));
     }
 
     #[test]
