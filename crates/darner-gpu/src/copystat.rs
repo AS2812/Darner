@@ -183,9 +183,28 @@ pub(crate) enum C {
     UavOnResources,
     UavFolded,
     UavQuiet,
+    /// Per-draw descriptor tables (`draw.rs` `State::tables`; the `desc
+    /// tables:` line): nanoseconds in the function and its calls; building
+    /// the `RecordHash` keys and the records hashed; the fill loop and the
+    /// slots it filled; `fresh_tables` hits and misses; views the fill made
+    /// (calls of `make_at` and `constant_at`) against slots `make_listed`
+    /// served; root SRV/UAV one-slot tables made. The time inside
+    /// `host.dynamic` is `DynamicNs`.
+    TablesNs,
+    TablesCalls,
+    HashNs,
+    HashRecords,
+    FillNs,
+    FillSlots,
+    TableHits,
+    TableMisses,
+    CreateViews,
+    ListedHits,
+    RootTables,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
+const _: () = assert!((C::RootTables as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1752,6 +1771,58 @@ fn page_faults() -> u64 {
     u64::from(c.PageFaultCount)
 }
 
+/// `part` as a percentage of `whole` (0 when `whole` is 0).
+fn percent(part: f64, whole: f64) -> f64 {
+    if whole > 0.0 { part / whole * 100.0 } else { 0.0 }
+}
+
+/// The `desc tables:` line from the per-frame counters.
+fn desc_tables_line(c: &[f64]) -> String {
+    let g = |x: C| c[x as usize];
+    let ms = |x: C| g(x) / 1e6;
+    format!(
+        "desc tables: per frame {:.0} tables() calls {:.2} ms ({:.1}% of {:.1} ms list calls); \
+         hash {:.2} ms for {:.0} records; dynamic() {:.2} ms; fill {:.2} ms for {:.0} slots; \
+         fresh_tables {:.0} hits {:.0} misses; {:.0} views created, {:.0} slots from make_listed; \
+         {:.0} root tables",
+        g(C::TablesCalls),
+        ms(C::TablesNs),
+        percent(g(C::TablesNs), g(C::RecordNs)),
+        ms(C::RecordNs),
+        ms(C::HashNs),
+        g(C::HashRecords),
+        ms(C::DynamicNs),
+        ms(C::FillNs),
+        g(C::FillSlots),
+        g(C::TableHits),
+        g(C::TableMisses),
+        g(C::CreateViews),
+        g(C::ListedHits),
+        g(C::RootTables),
+    )
+}
+
+#[cfg(test)]
+mod desc_tables_tests {
+    use super::*;
+
+    #[test]
+    fn percent_handles_zero_whole() {
+        assert_eq!(percent(5.0, 0.0), 0.0);
+        assert_eq!(percent(1.0, 4.0), 25.0);
+    }
+
+    #[test]
+    fn the_line_shows_the_share() {
+        let mut c = vec![0.0; COUNTERS];
+        c[C::TablesNs as usize] = 6e6;
+        c[C::RecordNs as usize] = 10e6;
+        c[C::TablesCalls as usize] = 100.0;
+        let line = desc_tables_line(&c);
+        assert!(line.starts_with("desc tables: per frame 100 tables() calls 6.00 ms (60.0% of 10.0 ms"), "{line}");
+    }
+}
+
 /// Logs the counters per frame, and the ranges that took most bytes. The
 /// counters run from line to line, so they are divided by the frames
 /// presented since the last line, not by `frames` (the frames of the last
@@ -1824,6 +1895,7 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    tracing::info!("{}", desc_tables_line(&c));
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
