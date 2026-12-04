@@ -356,9 +356,14 @@ It takes two starts:
 
 1. **Recording the profile.** The first start builds an instrumented exe (as
    long as a release build) and plays it. It runs much slower while it
-   counts which code runs. Play as usual and leave the window open: the game
-   closes by itself 300 seconds after the world is first drawn, and writes
-   the profile (`-More DARNER_EXIT_AFTER_WORLD_S=600` for a longer run). The
+   counts which code runs. It needs nobody at the controls: it presses Enter
+   (the pad's A) every 3 seconds until the world is first drawn, which passes
+   the start screens and continues your save, and then stops pressing
+   (`DARNER_KEYS_UNTIL=world`; keys of your own with `-More DARNER_KEYS=...`
+   replace these). Leave the window open: the game closes by itself 300
+   seconds after the world is first drawn, and writes the profile
+   (`-More DARNER_EXIT_AFTER_WORLD_S=600` for a longer run). Playing in the
+   world meanwhile, instead of standing still, widens the profile. The
    timer starts in the world, not at the start: loading takes a few minutes
    longer with this build, so the whole run is about 8 minutes. The console
    counts down in red (`scheduled exit in 270 s`, every 30 seconds, then each
@@ -1756,6 +1761,7 @@ For logs and tests:
 | `DARNER_KEYS` | seconds:key, ... (e.g. 5:Enter) | off (not set) | Presses keys at set times after the start, with or without focus. For scripted test runs. |
 | `DARNER_KEYS_FILE` | a file path | off (not set) | Presses keys written to this file while the game runs (a test driver appends lines). For scripted test runs. |
 | `DARNER_KEYS_FROM` | world | from the start of input (not set) | With world, the times in DARNER_KEYS count from the first frame of the game world instead of from the start. |
+| `DARNER_KEYS_UNTIL` | world | to the end of the list (not set) | With world, DARNER_KEYS presses nothing from the first frame of the game world on: keys that only pass the start screens (the fullrelease build's profile run uses it). |
 | `DARNER_KNOWN_SHADERS` | a file path | not set | A saved shader cache that a developer test reads. |
 | `DARNER_LAND_LEAVE` | a file path | off (not set) | A file listing game memory ranges whose GPU writes are never copied back, made from a DARNER_LAND_READS census. A wrong list shows old data in the game. |
 | `DARNER_MEMBENCH_STRICT` | 0, 1 (1 = on) | off (not set) | For the memory benchmark test only: fails the test if memory that should be let go under pressure stays held. |

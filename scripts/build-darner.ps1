@@ -481,6 +481,15 @@ if ($pgoTraining) {
     # the first frame of the world, not from the start: the instrumented build took 3 min 5 s to get there
     # (Series S, 2026-12-04), and a window closed 8 minutes after the start was 24 s short.
     if (-not $asked.ContainsKey('DARNER_EXIT_AFTER_WORLD_S')) { $settings.DARNER_EXIT_AFTER_WORLD_S = '300' }
+    # Unattended to the world as well: Enter (A on the stand-in pad) every 3 s from 10 s, for up to 15 minutes,
+    # passes the start screens and continues the save, as scripts\bench.ps1 does; DARNER_KEYS_UNTIL=world
+    # stops it at the world's first frame, where A would skip cutscenes and talk to people. Keys given with
+    # -More are left alone.
+    if (-not $asked.ContainsKey('DARNER_KEYS')) {
+        $settings.DARNER_KEYS = ((10..900 | Where-Object { $_ % 3 -eq 1 }) | ForEach-Object { "${_}:Enter" }) -join ','
+        $settings.DARNER_KEYS_UNTIL = 'world'
+        $settings.Remove('DARNER_KEYS_FROM')
+    }
     # The profile runtime writes where LLVM_PROFILE_FILE says. This exe's other runs here go to others\, which
     # pgo.ps1 does not read; the game's is named world-<pid> just before it starts (below).
     $pgoData = Join-Path $repo 'target\pgo-data'
