@@ -341,6 +341,9 @@ fn free_gb(path: &std::path::Path) -> Option<u64> {
 
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 
+/// `DARNER_PRELOAD_KEEP_MARKS=1` (off by default): a translator change keeps `warm-done.txt`.
+const KEEP_MARKS: &str = "DARNER_PRELOAD_KEEP_MARKS";
+
 const KEPT: &[&str] = &[
     "DARNER_HOME",
     // (Said by `darner_core::folders::apply`: these two came from F1's picks, not from Windows.)
@@ -348,6 +351,7 @@ const KEPT: &[&str] = &[
     "DARNER_CACHE_DIR_PICKED",
     darner_core::i18n::LANGUAGE,
     "DARNER_KEEP_OLD_SHADERS",
+    KEEP_MARKS,
     "DARNER_ADAPTER",
     "DARNER_CONFIG",
     "DARNER_GAME_DIR",
@@ -649,7 +653,8 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
     let Some(id) = darner_hle::modules::d3d12x::shader_translator_id() else { return };
     let Ok(cfg) = darner_core::Config::load() else { return };
-    match clear_stale_in(&cfg.cache_dir, &id) {
+    let env_is_1 = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    match clear_stale_in(&cfg.cache_dir, &id, keeps_marks(env_is_1(KEEP_MARKS), env_is_1("DARNER_WARM_SHARED"))) {
         Ok(Some(freed)) => println!(
             "This update translates shaders differently: the old shader cache ({:.0} MB) was deleted; shaders are made again.",
             freed as f64 / 1e6
@@ -659,10 +664,19 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
 }
 
+/// Whether a translator change keeps the done marks (`DARNER_PRELOAD_KEEP_MARKS=1`). The marks are
+/// named by the translated code (`known::names`) under a fingerprint without the translator, so a
+/// pipeline whose translation changed has a new name and is made again; one that did not keeps its
+/// mark, and the driver's cache (by content) answers for it. Not with `DARNER_WARM_SHARED=1`: those
+/// marks mean "stored in the host pipeline library", which this change deletes.
+fn keeps_marks(switch: bool, shared: bool) -> bool {
+    switch && !shared
+}
+
 /// `Some(bytes freed)` when `cache` held translated shaders or host pipeline
 /// artifacts of another translator than `id` (or had no mark) and they were
 /// deleted; the mark then names `id`.
-fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
+fn clear_stale_in(cache: &Path, id: &str, keep_marks: bool) -> std::io::Result<Option<u64>> {
     let mark = cache.join(TRANSLATOR_MARK);
     let old = match std::fs::read(&mark) {
         Ok(bytes) => String::from_utf8(bytes).ok(),
@@ -672,7 +686,7 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
     if old.as_deref().map(str::trim) == Some(id) {
         return Ok(None);
     }
-    let freed = clear_stale_artifacts_in(cache)?;
+    let freed = clear_stale_artifacts_in(cache, keep_marks)?;
     std::fs::create_dir_all(cache)?;
     std::fs::write(&mark, id)?;
     Ok(freed)
@@ -680,9 +694,9 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
 
 /// Whether a direct entry in `cache/pipelines` is a translator-dependent host
 /// build artifact rather than part of the title's recorded pipeline book.
-fn is_stale_pipeline_entry(name: &str) -> bool {
+fn is_stale_pipeline_entry(name: &str, keep_marks: bool) -> bool {
     name == "adapters"
-        || name == "warm-done.txt"
+        || (name == "warm-done.txt" && !keep_marks)
         || name == "warm-bad.txt"
         || name.starts_with("host-pipelines.")
 }
@@ -692,7 +706,7 @@ fn is_stale_pipeline_entry(name: &str) -> bool {
 /// pipeline book (`known-*.bin`, `early-pipelines.txt`, `slow-pipelines.txt`,
 /// `static-samplers.txt`). Returns `Some(bytes freed)` if any stale entry was
 /// present and removed.
-fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
+fn clear_stale_artifacts_in(cache: &Path, keep_marks: bool) -> std::io::Result<Option<u64>> {
     let mut removed = false;
     let mut freed = 0u64;
     let shaders = cache.join("shaders");
@@ -707,7 +721,7 @@ fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if !is_stale_pipeline_entry(name) {
+            if !is_stale_pipeline_entry(name, keep_marks) {
                 continue;
             }
             let path = entry.path();
@@ -3073,7 +3087,7 @@ mod tests {
             put(file, 9);
         }
         put("images/title.dll", 7);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(29));
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), Some(29));
         assert!(!cache.join("shaders").exists());
         for gone in [
             "pipelines/host-pipelines.bin",
@@ -3093,27 +3107,61 @@ mod tests {
         // The same translator: what it made is kept.
         put("shaders/00/b.bin", 4);
         put("pipelines/adapters/gpu0/host-pipelines.bin", 8);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), None);
         assert!(cache.join("shaders/00/b.bin").is_file());
         assert!(cache.join("pipelines/adapters/gpu0/host-pipelines.bin").is_file());
         // Another one: deleted again, the pipeline book still kept, and the mark names it.
-        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(12));
+        assert_eq!(clear_stale_in(&cache, "newer 1", false).unwrap(), Some(12));
         for kept in book {
             assert!(cache.join(kept).is_file(), "{kept} should survive a second translator change");
         }
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newer 1");
         // Only the pipeline book present (no stale artifacts): nothing deleted, mark written.
         let _ = std::fs::remove_file(cache.join(TRANSLATOR_MARK));
-        assert_eq!(clear_stale_in(&cache, "newest 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "newest 1", false).unwrap(), None);
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newest 1");
         for kept in book {
             assert!(cache.join(kept).is_file());
         }
         // No cache yet: nothing to delete, the mark is written.
         let _ = std::fs::remove_dir_all(&cache);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), None);
         assert!(cache.join(TRANSLATOR_MARK).is_file());
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn done_marks_survive_a_translator_change_only_when_asked() {
+        let cache = std::env::temp_dir().join(format!("darner-keep-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let put = |file: &str| {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"0123456789abcdef name
+").unwrap();
+        };
+        let all = ["shaders/00/a.bin", "pipelines/host-pipelines.bin", "pipelines/warm-bad.txt", "pipelines/warm-done.txt"];
+        for file in all {
+            put(file);
+        }
+        // Kept: the mark. Everything else of another translator goes as before.
+        assert!(clear_stale_in(&cache, "new 1", true).unwrap().is_some());
+        assert!(cache.join("pipelines/warm-done.txt").is_file());
+        for gone in ["shaders", "pipelines/host-pipelines.bin", "pipelines/warm-bad.txt"] {
+            assert!(!cache.join(gone).exists(), "{gone}");
+        }
+        // Off: deleted, exactly as on main.
+        for file in all {
+            put(file);
+        }
+        assert!(clear_stale_in(&cache, "newer 1", false).unwrap().is_some());
+        assert!(!cache.join("pipelines/warm-done.txt").exists());
+        let _ = std::fs::remove_dir_all(&cache);
+        // The switch is off by default and never with shared marks.
+        assert!(!keeps_marks(false, false));
+        assert!(keeps_marks(true, false));
+        assert!(!keeps_marks(true, true));
+        assert!(stale_switch("DARNER_PRELOAD") && !stale_switch(KEEP_MARKS));
     }
 
     #[test]
