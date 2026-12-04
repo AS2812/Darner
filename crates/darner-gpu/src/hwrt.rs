@@ -2865,10 +2865,15 @@ const SLOT_RETURN_GUID: windows::core::GUID = windows::core::GUID::from_u128(0x6
 
 /// A run of `units` in one of the heaps, a new heap made if none has one.
 fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap<HeapHandle>>, usize)> {
-    let mut pool = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = pool.take_existing(units) {
-        return Some(slot);
+    {
+        let pool = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = pool.take_existing(units) {
+            return Some(slot);
+        }
     }
+    // Create the heap outside `blas_heaps()` so `SlotReturn::drop` (which runs
+    // under the D3D12 runtime's release path) can never invert lock order with
+    // `CreateHeap`.
     let bytes = BLAS_HEAP_CLASS_BYTES[blas_heap_class(units)];
     let mut made: Option<ID3D12Heap> = None;
     // SAFETY: plain heap creation.
@@ -2885,7 +2890,15 @@ fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap<HeapH
     }
     .ok()?;
     let heap = made?;
-    crate::cardledger::retag(&heap, crate::cardledger::Kind::AccelStructure);
+    crate::cardledger::heap(&heap, crate::cardledger::Kind::AccelStructure);
+    let mut pool = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = pool.take_existing(units) {
+        // Another thread freed space or added a heap while `CreateHeap` ran;
+        // drop the extra heap outside the pool lock.
+        drop(pool);
+        drop(heap);
+        return Some(slot);
+    }
     BLAS_HEAP_STATS[2].fetch_add(1, Ordering::Relaxed);
     BLAS_HEAP_STATS[6].fetch_add(bytes, Ordering::Relaxed);
     Some(pool.push_new(HeapHandle(heap), units))
