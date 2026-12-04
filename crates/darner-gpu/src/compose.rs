@@ -13,6 +13,15 @@ use crate::host::Host;
 
 /// Display-space lift of dark scene pixels, before the interface is blended.
 /// Zero preserves the title's output; the largest accepted lift is 0.3.
+/// `DARNER_MENU_SIDES`: on (the default) a full-screen menu (the map, the
+/// pause menu) in a wider or taller output than the game's 16:9 interface
+/// has the picture beside it blurred and darkened and its edges faded into
+/// that; `0` shows the picture beside it as it is.
+pub(crate) fn menu_sides() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_MENU_SIDES").map_or(true, |v| v.trim() != "0"))
+}
+
 pub(crate) fn shadow_lift() -> f32 {
     std::env::var("DARNER_SHADOW_LIFT")
         .ok()
@@ -126,8 +135,9 @@ impl Placement {
 /// Root constants: each plane's source and place (8 each), whether there
 /// is a second plane, the shadow lift, whether the output is HDR10 (PQ),
 /// then the interface's paper white, then the exposure scale (1 is off),
-/// then whether to clear cinematic bars.
-const CONSTANTS: u32 = 22;
+/// then whether to clear cinematic bars, then whether a full-screen menu
+/// softens the picture around the centred interface.
+const CONSTANTS: u32 = 23;
 
 const UI_COLOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 pub(crate) const UI_COLOR_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
@@ -135,7 +145,7 @@ pub(crate) const UI_COLOR_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
 );
 
 pub(crate) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=22, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=23, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -146,6 +156,7 @@ cbuffer Planes : register(b0) {
     uint pq; float paper_white;
     float exposure;
     uint clear_cinematic_bars;
+    uint menu_sides;
 };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -244,6 +255,58 @@ bool covered_scene_row(float2 uv) {
     return any(max(left, max(middle, right)) > 0.008);
 }
 
+// The interface plane's free edges: where it is centred at its own shape
+// inside a wider (or taller) output, a full-screen menu (the map, the pause
+// menu, briefs) fills it edge to edge; the HUD leaves its edges clear.
+bool interface_inset_x() { return over_place.x > 0.002; }
+bool interface_inset_y() { return over_place.y > 0.002; }
+bool menu_open() {
+    float covered = 0;
+    [unroll]
+    for (uint i = 0; i < 6; ++i) {
+        float t = 0.2 + 0.12 * i;
+        float2 a, b;
+        if (interface_inset_x()) {
+            float w = over_place.z - over_place.x;
+            float y = lerp(over_place.y, over_place.w, t);
+            a = float2(over_place.x + 0.004 * w, y);
+            b = float2(over_place.z - 0.004 * w, y);
+        } else {
+            float h = over_place.w - over_place.y;
+            float x = lerp(over_place.x, over_place.z, t);
+            a = float2(x, over_place.y + 0.004 * h);
+            b = float2(x, over_place.w - 0.004 * h);
+        }
+        covered += plane(over, over_source, over_place, a).a + plane(over, over_source, over_place, b).a;
+    }
+    return covered >= 12 * 0.9;
+}
+// The scene behind a menu, out of focus: an even disc (64 taps on a
+// golden-angle spiral, a radius of 1.5% of the width), darkened.
+float3 menu_background(float2 uv) {
+    uint width, height;
+    scene.GetDimensions(width, height);
+    float aspect = float(width) / max(float(height), 1.0);
+    float3 sum = 0;
+    [unroll]
+    for (uint i = 0; i < 64; ++i) {
+        float r = 0.015 * sqrt((i + 0.5) / 64.0);
+        float a = i * 2.39996323;
+        float2 at = clamp(uv + float2(cos(a), sin(a) * aspect) * r, 0.0005, 0.9995);
+        sum += plane(scene, scene_source, scene_place, at).rgb;
+    }
+    return clean(sum / 64.0) * 0.4;
+}
+// How far `uv` is inside the interface plane's free edges, as a share of the
+// output's width (negative outside it).
+float interface_edge_distance(float2 uv) {
+    if (interface_inset_x()) return min(uv.x - over_place.x, over_place.z - uv.x);
+    uint width, height;
+    scene.GetDimensions(width, height);
+    float tall = float(height) / max(float(width), 1.0);
+    return min(uv.y - over_place.y, over_place.w - uv.y) * tall;
+}
+
 float4 composite(V v, out float4 o) {
     float4 s = plane(scene, scene_source, scene_place, v.uv);
     o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
@@ -264,7 +327,19 @@ float4 composite(V v, out float4 o) {
         && opaque_black(o) && covered_scene_row(v.uv)) {
         o = 0;
     }
-    return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
+    float3 c = clean(o.rgb + s.rgb * (1 - clean1(o.a)));
+    // A full-screen menu in a wider or taller output: the picture beside it
+    // blurred and darkened, and the menu's free edges faded into that.
+    static const float FADE = 0.0075;
+    [branch]
+    if (menu_sides != 0 && has_over != 0 && (interface_inset_x() || interface_inset_y())) {
+        float d = interface_edge_distance(v.uv);
+        [branch]
+        if (d < FADE && menu_open()) {
+            c = lerp(menu_background(v.uv), c, smoothstep(0.0, FADE, d));
+        }
+    }
+    return float4(c, 1);
 }
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
@@ -520,6 +595,7 @@ impl Composer {
         constants[19] = crate::host::paper_white().to_bits();
         constants[20] = exposure_scale(exposure_ev()).to_bits();
         constants[21] = u32::from(clear_cinematic_bars);
+        constants[22] = u32::from(menu_sides());
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -676,14 +752,161 @@ mod exposure_tests {
         assert!(exposure_uses_single(DXGI_FORMAT_R16G16B16A16_FLOAT));
         assert!(!exposure_uses_single(DXGI_FORMAT_R8G8B8A8_UNORM));
         assert!(!exposure_uses_single(DXGI_FORMAT_R10G10B10A2_UNORM));
-        assert!(SOURCE.contains("num32BitConstants=21"));
-        assert_eq!(CONSTANTS, 21);
+        assert!(SOURCE.contains("num32BitConstants=23"));
+        assert_eq!(CONSTANTS, 23);
     }
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
 mod tests {
     use super::*;
+
+    /// Renders a `W`x1 output from a uniform scene and a uniform overlay
+    /// placed at `dest` (uv), with the menu-sides switch, on WARP.
+    fn menu_sides_on_warp(scene_color: [f32; 4], overlay_color: [f32; 4], dest: [f32; 4], sides: bool) -> Vec<[u8; 4]> {
+        use crate::indirect::tests::WarpHarness;
+        const W: u32 = 40;
+        let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let composer = Composer::for_device(&gpu.device, format).unwrap();
+        let (readback, mapped, _) = gpu.shared_buffer(256);
+        // SAFETY: every resource and descriptor remains alive until the
+        // harness fence completes; all transitions and view formats agree.
+        unsafe {
+            let texture = || {
+                let mut texture = None;
+                gpu.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(W),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut texture,
+                    )
+                    .unwrap();
+                texture.unwrap()
+            };
+            let base: ID3D12Resource = texture();
+            let overlay = texture();
+            let output = texture();
+            let rtvs: ID3D12DescriptorHeap = gpu
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+            let views: ID3D12DescriptorHeap = gpu
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let rtv_step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let rtv = |i| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtvs.GetCPUDescriptorHandleForHeapStart().ptr + i * rtv_step };
+            let l = &gpu.list;
+            for (i, resource) in [&base, &overlay, &output].iter().enumerate() {
+                gpu.device.CreateRenderTargetView(*resource, None, rtv(i));
+            }
+            l.ClearRenderTargetView(rtv(0), &scene_color, None);
+            l.ClearRenderTargetView(rtv(1), &overlay_color, None);
+            let srv_step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            for (i, resource) in [&base, &overlay].iter().enumerate() {
+                gpu.device.CreateShaderResourceView(
+                    *resource,
+                    None,
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i * srv_step },
+                );
+            }
+            crate::barstat::rb(l, &[
+                crate::host::transition(&base, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                crate::host::transition(&overlay, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            ]);
+            l.OMSetRenderTargets(1, Some(&rtv(2)), false, None);
+            l.SetDescriptorHeaps(&[Some(views.clone())]);
+            l.SetGraphicsRootSignature(&composer.root);
+            l.SetPipelineState(&composer.pso);
+            let mut constants = [0u32; CONSTANTS as usize];
+            for (i, v) in [0.0f32, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0].into_iter().enumerate() {
+                constants[i] = v.to_bits();
+            }
+            for (i, v) in [0.0f32, 0.0, 1.0, 1.0].into_iter().chain(dest).enumerate() {
+                constants[8 + i] = v.to_bits();
+            }
+            constants[16] = 1;
+            constants[20] = 1.0f32.to_bits();
+            constants[22] = u32::from(sides);
+            l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+            l.SetGraphicsRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: W as f32, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, right: W as i32, top: 0, bottom: 1 }]);
+            l.DrawInstanced(3, 1, 0, 0);
+            crate::barstat::rb(l, &[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let destination = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: W, Height: 1, Depth: 1, RowPitch: 256 },
+                    },
+                },
+            };
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&output),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            l.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+            gpu.submit_and_wait();
+            std::slice::from_raw_parts(mapped, W as usize * 4).chunks(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+        }
+    }
+
+    #[test]
+    fn a_full_screen_menu_softens_the_picture_beside_it_on_warp() {
+        let scene = [0.5, 0.25, 0.75, 1.0];
+        let near = |a: [u8; 4], b: [f32; 3]| (0..3).all(|c| (f32::from(a[c]) - b[c] * 255.0).abs() <= 3.0);
+        // The interface centred over the middle half of a wider output.
+        let dest = [0.25, 0.0, 0.75, 1.0];
+        // A full-screen menu: opaque edge to edge. Beside it the (uniform)
+        // scene is darkened to 40%, the menu's middle is the menu.
+        let menu = [0.1, 0.2, 0.3, 1.0];
+        let out = menu_sides_on_warp(scene, menu, dest, true);
+        assert!(near(out[2], [0.2, 0.1, 0.3]), "beside the menu: {:?}", out[2]);
+        assert!(near(out[37], [0.2, 0.1, 0.3]), "beside the menu: {:?}", out[37]);
+        assert!(near(out[20], [0.1, 0.2, 0.3]), "the menu: {:?}", out[20]);
+        // Switched off: the scene beside it as it is.
+        let out = menu_sides_on_warp(scene, menu, dest, false);
+        assert!(near(out[2], [0.5, 0.25, 0.75]), "switch off: {:?}", out[2]);
+        // The HUD (clear at its edges): the scene beside it untouched.
+        let out = menu_sides_on_warp(scene, [0.0; 4], dest, true);
+        assert!(near(out[2], [0.5, 0.25, 0.75]), "HUD: {:?}", out[2]);
+        assert!(near(out[20], [0.5, 0.25, 0.75]), "HUD: {:?}", out[20]);
+        // A whole-screen interface (16:9 output): nothing to soften.
+        let out = menu_sides_on_warp(scene, menu, [0.0, 0.0, 1.0, 1.0], true);
+        assert!(near(out[2], [0.1, 0.2, 0.3]), "16:9: {:?}", out[2]);
+    }
 
     #[test]
     fn shadow_lift_preserves_highlights_and_opaque_ui_on_warp() {
