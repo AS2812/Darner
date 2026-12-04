@@ -67,18 +67,18 @@ pub fn saved_language() -> Option<String> {
         .or_else(|| home().and_then(read))
 }
 
-fn select<'a>(
+fn select<T: AsRef<str>>(
     explicit: Option<&str>,
     env: Option<&str>,
     saved: Option<&str>,
-    system: impl IntoIterator<Item = &'a str>,
+    system: impl IntoIterator<Item = T>,
 ) -> Option<&'static Catalog> {
     fn non_empty(s: Option<&str>) -> Option<&str> {
         s.map(str::trim).filter(|tag| !tag.is_empty())
     }
     match non_empty(explicit).or_else(|| non_empty(env)).or_else(|| non_empty(saved)) {
         Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => find(tag),
-        _ => system.into_iter().find_map(find),
+        _ => system.into_iter().find_map(|tag| find(tag.as_ref())),
     }
 }
 
@@ -88,8 +88,8 @@ pub fn initialize(explicit: Option<&str>) {
         let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
         let has_env = env.as_deref().is_some_and(|tag| !tag.trim().is_empty());
         let saved = (specified.is_none() && !has_env).then(saved_language).flatten();
-        let sys = system_languages();
-        select(specified, env.as_deref(), saved.as_deref(), sys.iter().map(String::as_str))
+        let system = std::iter::once_with(system_languages).flatten();
+        select(specified, env.as_deref(), saved.as_deref(), system)
     });
 }
 
