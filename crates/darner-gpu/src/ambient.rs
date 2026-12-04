@@ -990,6 +990,24 @@ fn bound_asked() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_AMBIENT_SPECULAR_BOUND").is_some_and(|v| v == "1"))
 }
 
+/// `DARNER_AMBIENT_SPECULAR_FILL=1` (off by default; with the reflection stand-in on): every
+/// dispatch of the miss program for opaque and transparent surfaces is followed by
+/// [`without_depth`], which gives every texel of the rays' image the light around, in place of the
+/// estimate along the reflected direction and of the bound; and the opaque layer's program, left
+/// out otherwise, runs (`draw.rs`, `sky_miss_left_out`).
+///
+/// Why: the rays' image is written in tiles, and only the miss program writes the tiles of rays
+/// that found nothing. Left out (for the white grain of its sky light on floors), those tiles kept
+/// bytes of earlier frames: pieces of the picture from other views and black blocks, read by every
+/// glossy surface as a shimmer that moves with the camera (a blue bucket, blinds, a counter; a
+/// fork's frame capture, 2026-11-28). The estimate along the reflected direction makes its normals
+/// from the depth and is the grain itself on a floor seen at a grazing angle. The light around has
+/// no direction and no texel of its own: nothing to be ragged. Port of the fill in advxrsary's
+/// fork commit dd8979582 (fork PR #4347), where it was on by default.
+pub(crate) fn fill_asked() -> bool {
+    crate::asked_for!("DARNER_AMBIENT_SPECULAR_FILL") && specular().is_some()
+}
+
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
     /// The image the title's program just wrote.
@@ -1113,7 +1131,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     let Some(Specular { share, sky }) = specular() else {
         return false;
     };
-    if !bound_asked() {
+    if !(bound_asked() || fill_asked()) {
         return false;
     }
     let Some(pass) = pass() else {
