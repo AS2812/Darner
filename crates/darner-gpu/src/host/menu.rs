@@ -210,7 +210,7 @@ const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 fn page_of(var: &str) -> &'static str {
     match var {
         X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
-        "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
+        "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_EXPOSURE" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
@@ -469,6 +469,12 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "menu.help.shadow_lift.3",
 ];
 
+const ABOUT_EXPOSURE: [&str; 3] = [
+    "menu.help.exposure.1",
+    "menu.help.exposure.2",
+    "menu.help.exposure.3",
+];
+
 /// The rows a preset sets. Water light and the two passes left out stay as the defaults
 /// have them in every preset: turned on they show dark blocks underwater (#739) and smears.
 const PRESET_ROWS: &[&str] = &[
@@ -573,6 +579,7 @@ const ITEMS: &[Item] = &[
     Item { var: MIP_BIAS, label: "TEXTURE LOD BIAS", values: &[("", "OFF"), ("auto", "AUTO (DLSS)"), ("auto-soft", "AUTO SOFT"), ("-3", "-3.00"), ("-2.75", "-2.75"), ("-2.5", "-2.50"), ("-2.25", "-2.25"), ("-2", "-2.00"), ("-1.75", "-1.75"), ("-1.5", "-1.50"), ("-1.25", "-1.25"), ("-1", "-1.00"), ("-0.75", "-0.75"), ("-0.5", "-0.50"), ("-0.25", "-0.25"), ("0", "0.00"), ("0.25", "+0.25"), ("0.5", "+0.50"), ("0.75", "+0.75"), ("1", "+1.00")], live: true },
     Item { var: "DARNER_AMBIENT", label: "menu.setting.light_estimate", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "menu.value.off")], live: false },
     Item { var: "DARNER_SHADOW_LIFT", label: "menu.setting.gray_shadow_lift", values: &[("0", "menu.option.gray_shadow_lift.0"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "menu.option.gray_shadow_lift.0_3")], live: true },
+    Item { var: "DARNER_EXPOSURE", label: "menu.setting.exposure", values: &[("-1", "-1 EV"), ("-0.5", "-0.5 EV"), ("0", "menu.option.exposure.0"), ("0.5", "+0.5 EV"), ("1", "+1 EV")], live: true },
     Item { var: "DARNER_PROBE_NEUTRAL", label: "menu.setting.neutral_probe_light", values: &[("0.3", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_AMBIENT_SPECULAR", label: "menu.setting.reflection_estimate", values: ON_UNSET, live: false },
     Item { var: "DARNER_AMBIENT_AIR", label: "menu.setting.fog_cap", values: &[("0.5", "0.5"), ("0.6", "0.6"), ("0.75", "0.75"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "menu.value.none")], live: false },
@@ -985,6 +992,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "DARNER_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        "DARNER_EXPOSURE" => ABOUT_EXPOSURE,
         SHARPEN => [
             "menu.setting.sharpen_amount.help.1",
             "menu.setting.sharpen_amount.help.2",
@@ -1468,6 +1476,10 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
     if matches!(item.var, "DARNER_SHADOW_LIFT" | SHARPEN | PRELOAD_JOBS) && value.is_empty() {
         return Some(0);
     }
+    // Unset is OFF, the middle step.
+    if item.var == "DARNER_EXPOSURE" && value.is_empty() {
+        return item.values().iter().position(|(v, _)| *v == "0");
+    }
     item.values().iter().position(|(v, _)| *v == value)
 }
 
@@ -1909,7 +1921,7 @@ fn value_colour(var: &str, shown: &str) -> Rgb {
     }
     match shown {
         "menu.value.on" | "menu.value.shown" | "menu.option.reflex.boost" | "2X" | "3X" | "4X" | "5X" | "menu.option.frame_generation.6" => theme::MINT,
-        "menu.value.off" | "menu.value.hidden" | "menu.value.none" | "menu.option.gray_shadow_lift.0"
+        "menu.value.off" | "menu.value.hidden" | "menu.value.none" | "menu.option.gray_shadow_lift.0" | "menu.option.exposure.0"
         | "menu.option.stats_transparency.default" | "menu.value.stage_off" | "menu.option.join_parts.default" | "menu.value.not_set" => theme::MUTED,
         _ if matches!(var, PRESET | DLSS | X_RES | S_RES | CONSOLE | BINDS) => theme::CYAN,
         _ => theme::TEXT,
