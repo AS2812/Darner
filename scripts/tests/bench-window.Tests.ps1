@@ -42,6 +42,26 @@ Describe 'Per-frame percentiles in the requested benchmark window' {
         }
     }
 
+    It 'keeps the window ending at a report when the following batch is missing' {
+        foreach ($nextReport in '15', '20') {
+            $lines = $log + ($batch -f $nextReport, 50, $plain)
+            Set-Content -LiteralPath (Join-Path $TestDrive 'darner.log') -Value $lines
+            & $bench -From $TestDrive -Warmup 6 -Seconds 4 6>$null
+            $result = Get-Content -Raw (Join-Path $TestDrive 'summary.json') | ConvertFrom-Json
+            $result.frames | Should Be 38
+            $result.p99_ms | Should Be 100
+        }
+    }
+
+    It 'withholds the percentile when the batch ending at the cutoff is missing' {
+        $lines = $log[0..2] + ($batch -f '15', 50, $plain) + ($batch -f '20', 50, $plain)
+        Set-Content -LiteralPath (Join-Path $TestDrive 'darner.log') -Value $lines
+        & $bench -From $TestDrive -Warmup 6 -Seconds 4 6>$null
+        $result = Get-Content -Raw (Join-Path $TestDrive 'summary.json') | ConvertFrom-Json
+        $result.frames | Should Be 0
+        $result.p99_ms | Should BeNullOrEmpty
+    }
+
     It 'withholds the percentile if a later timestamp crosses back into the window' {
         $lines = $log + ($batch -f '15', 50, $plain) + ($batch -f '15', 50, $plain) + ($batch -f '07', 50, $plain)
         Set-Content -LiteralPath (Join-Path $TestDrive 'darner.log') -Value $lines

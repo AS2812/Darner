@@ -292,8 +292,9 @@ function Get-WindowFrameTimes($batches, [datetime]$worldAt, [datetime]$from, [da
     for ($i = 1; $i -lt $batches.Count; $i++) {
         $batch = $batches[$i]
         $previous = $batches[$i - 1].at
-        # A disjoint tail cannot affect this window. Keep scanning in case a later stamp crosses back.
-        if ($previous -gt $to -and $batch.at -gt $to) { continue }
+        # A batch following the cutoff report ends its first frame after the window.
+        # Keep scanning in case a later stamp crosses back.
+        if ($previous -ge $to -and $batch.at -gt $to) { continue }
         $span = ($batch.at - $previous).TotalMilliseconds
         if ($span -le 0) {
             $notes.Add('frame percentiles unavailable: frame-log timestamps went backwards or repeated')
