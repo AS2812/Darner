@@ -278,6 +278,14 @@ bool menu_open() {
     }
     return covered >= 24 * 0.9;
 }
+// A cutscene's letterbox in an interface centred inside a wider (or taller)
+// output: its top and bottom rows opaque black, its middle open.
+bool letterbox() {
+    float h = over_place.w - over_place.y;
+    return black_overlay_row(over_place.y + 0.004 * h) && black_overlay_row(over_place.w - 0.004 * h)
+        && !black_overlay_row(lerp(over_place.y, over_place.w, 0.5));
+}
+
 // The scene behind a menu, out of focus: an even disc (64 taps on a
 // golden-angle spiral, a radius of 1.5% of the width), darkened.
 float3 menu_background(float2 uv) {
@@ -285,7 +293,7 @@ float3 menu_background(float2 uv) {
     scene.GetDimensions(width, height);
     float aspect = float(width) / max(float(height), 1.0);
     float3 sum = 0;
-    [unroll]
+    [loop]
     for (uint i = 0; i < 64; ++i) {
         float r = 0.015 * sqrt((i + 0.5) / 64.0);
         float a = i * 2.39996323;
@@ -334,6 +342,12 @@ float4 composite(V v, out float4 o) {
         [branch]
         if (d < FADE && menu_open()) {
             c = lerp(menu_background(v.uv), c, smoothstep(0.0, FADE, d));
+        } else if (d < 0 && clear_cinematic_bars == 0) {
+            // Beside (or above and below) a cutscene's letterbox: the bars
+            // reach the output's edges. Beside it, the rows where the
+            // interface is black across; above and below it, all of it.
+            [branch]
+            if (letterbox() && (interface_inset_y() || black_overlay_row(v.uv.y))) c = 0;
         }
     }
     return float4(c, 1);
@@ -933,18 +947,23 @@ mod tests {
     }
 
     #[test]
-    fn a_cutscenes_letterbox_is_not_a_menu_on_warp() {
+    fn a_cutscenes_letterbox_reaches_the_output_edges_on_warp() {
         let scene = [0.5, 0.25, 0.75, 1.0];
         let near = |a: [u8; 4], b: [f32; 3]| (0..3).all(|c| (f32::from(a[c]) - b[c] * 255.0).abs() <= 3.0);
         // A taller output (4:3): the interface centred over the middle 3/4,
         // its free edges the top and bottom. Row 1 is above it, row 20 its middle.
         let dest = [0.0, 0.125, 1.0, 0.875];
         let at = |out: &[[u8; 4]], row: usize| out[row * 40 + 20];
-        // Letterbox bars along the top and bottom of the interface: the
-        // picture above and below is left as it is.
+        // Letterbox bars along the top and bottom of the interface: not a
+        // menu (no softened picture), the bars reach the output's edges, the
+        // picture between them is the scene.
         let out = menu_sides_grid_on_warp(scene, [0.0, 0.0, 0.0, 1.0], dest, true, 40, 6);
-        assert!(near(at(&out, 1), [0.5, 0.25, 0.75]), "above a letterbox: {:?}", at(&out, 1));
-        assert!(near(at(&out, 38), [0.5, 0.25, 0.75]), "below a letterbox: {:?}", at(&out, 38));
+        assert!(near(at(&out, 1), [0.0, 0.0, 0.0]), "above a letterbox: {:?}", at(&out, 1));
+        assert!(near(at(&out, 38), [0.0, 0.0, 0.0]), "below a letterbox: {:?}", at(&out, 38));
+        assert!(near(at(&out, 20), [0.5, 0.25, 0.75]), "between the bars: {:?}", at(&out, 20));
+        // Switched off: the picture above and below left as it is.
+        let out = menu_sides_grid_on_warp(scene, [0.0, 0.0, 0.0, 1.0], dest, false, 40, 6);
+        assert!(near(at(&out, 1), [0.5, 0.25, 0.75]), "switched off: {:?}", at(&out, 1));
         // A full-screen menu there: the picture above it darkened.
         let menu = [0.1, 0.2, 0.3, 1.0];
         let out = menu_sides_grid_on_warp(scene, menu, dest, true, 40, 0);
