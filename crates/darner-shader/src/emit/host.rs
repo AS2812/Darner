@@ -189,11 +189,36 @@ mod adapter_tests {
     }
 }
 
+/// The last device made of each kind (card, WARP), kept for the life of the
+/// process.
+///
+/// D3D12 gives one device per adapter while one is alive, and vkd3d-proton
+/// does the same. Without one kept, every test case that makes a host makes
+/// a device again. Under vkd3d-proton on an RTX 4080 that took 256 ms each,
+/// 56 times in one test, most of it in the driver. Sixteen tests at once
+/// then waited on each other there and ran no faster than one at a time.
+struct Kept(Option<ID3D12Device>);
+// SAFETY: a D3D12 device may be used from any thread.
+unsafe impl Send for Kept {}
+static KEPT: [std::sync::Mutex<Kept>; 2] = [const { std::sync::Mutex::new(Kept(None)) }; 2];
+
 impl Host {
     /// The card `hardware_adapter` takes (else the default adapter), or WARP
     /// with `warp` (or `DARNER_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("DARNER_WARP").is_ok_and(|v| v == "1");
+        let mut kept = KEPT[usize::from(warp)].lock().unwrap_or_else(|e| e.into_inner());
+        // (A removed device would be given again: it goes first.)
+        // SAFETY: a call on a live device.
+        if kept.0.as_ref().is_some_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err()) {
+            kept.0 = None;
+        }
+        let host = Self::make(warp)?;
+        kept.0 = Some(host.device.clone());
+        Ok(host)
+    }
+
+    fn make(warp: bool) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `DARNER_D3D12_DEBUG`: the debug layer, whose messages a
