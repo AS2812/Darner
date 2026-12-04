@@ -1546,7 +1546,7 @@ enum MenuKey {
 static MENU_KEYS: Mutex<Vec<MenuKey>> = Mutex::new(Vec::new());
 
 // The target under the left button, retained until release so dragging off cancels the click.
-static MOUSE_LEFT_PRESS: Mutex<Option<BoxHit>> = Mutex::new(None);
+static MOUSE_LEFT_PRESS: Mutex<Option<MouseTarget>> = Mutex::new(None);
 
 // A toggle stays pending until the frame has applied it or focus loss cancels it.
 // The input sampler can run many times before a single presented frame.
@@ -1844,6 +1844,21 @@ struct BoxHit {
     tab: Option<usize>,
     /// Index in `Hits::tabs`, distinguishing a tab from Q/E even when they share a destination.
     tab_hit: Option<usize>,
+}
+
+/// Row numbers are local to each of the menu's lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuList {
+    Settings,
+    Imports,
+    Bindings,
+    AutoDetect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MouseTarget {
+    list: MenuList,
+    hit: BoxHit,
 }
 
 /// Where the parts of a drawn box are, in pixels from its upper left corner.
@@ -3464,9 +3479,31 @@ impl Menu {
         self.changed = true;
     }
 
+    fn mouse_list(&self) -> MenuList {
+        if self.picking {
+            MenuList::Imports
+        } else if self.binds.is_some() {
+            MenuList::Bindings
+        } else if self.auto.done.is_some() {
+            MenuList::AutoDetect
+        } else {
+            MenuList::Settings
+        }
+    }
+
+    fn mouse_target(&self, position: Option<(i32, i32, i32, i32)>) -> Option<MouseTarget> {
+        let pos = self.mouse_backbuffer_pos(position)?;
+        let hit = self.hit_test(pos)?;
+        Some(MouseTarget { list: self.mouse_list(), hit })
+    }
+
     /// Bounds of the control currently held, using its hit identity rather than its destination.
     fn pressed_rect(&self, hits: &Hits) -> Option<[u32; 4]> {
-        let hit = (*MOUSE_LEFT_PRESS.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let target = (*MOUSE_LEFT_PRESS.lock().unwrap_or_else(|e| e.into_inner()))?;
+        if target.list != self.mouse_list() {
+            return None;
+        }
+        let hit = target.hit;
         if let Some(tab_hit) = hit.tab_hit {
             return hits.tabs.get(tab_hit).map(|(_, rect)| *rect);
         }
@@ -3740,7 +3777,7 @@ impl Menu {
                         if down {
                             // Remember the press target so releasing on a different target cancels.
                             let hit = if open {
-                                self.mouse_backbuffer_pos(position).and_then(|pos| self.hit_test(pos))
+                                self.mouse_target(position)
                             } else {
                                 None
                             };
@@ -3755,17 +3792,16 @@ impl Menu {
                                 .take();
 
                             let released_hit = if open {
-                                self.mouse_backbuffer_pos(position).and_then(|pos| self.hit_test(pos))
+                                self.mouse_target(position)
                             } else {
                                 None
                             };
 
-                            if pressed_hit.is_some() {
+                            if let Some(pressed) = pressed_hit {
                                 self.changed = true;
-                            }
-
-                            if pressed_hit.is_some() && pressed_hit == released_hit {
-                                self.handle_left_click(released_hit);
+                                if Some(pressed) == released_hit {
+                                    self.handle_left_click(Some(pressed.hit));
+                                }
                             }
                         }
                     } else if vk == VK_RBUTTON && !down && open && self.mouse_backbuffer_pos(position).is_some() {
@@ -5765,6 +5801,25 @@ mod tests {
             menu.handle_left_click(menu.hit_test(point_of(&menu, ITEMS.len() + CLOSE, false)));
             assert!(!Menu::open());
         });
+    }
+
+    #[test]
+    fn mouse_release_cannot_match_a_row_in_another_list() {
+        fn row_target(menu: &Menu, row: usize) -> MouseTarget {
+            let (x, y) = point_of(menu, row, false);
+            menu.mouse_target(Some((x as i32, y as i32, 1920, 1080))).unwrap()
+        }
+
+        let mut menu = blank_menu();
+        menu.picking = true;
+        let press = row_target(&menu, 0);
+        assert_eq!(press, row_target(&menu, 0));
+
+        // Escape leaves the empty import list, where row zero was Back.
+        menu.picking = false;
+        let release = row_target(&menu, 0);
+        assert_eq!(release.hit, press.hit);
+        assert_ne!(release, press);
     }
 
     #[test]
