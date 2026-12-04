@@ -202,10 +202,10 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
     # NVIDIA's files: where DARNER_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else darner.exe's.
     $sl = if ($env:DARNER_STREAMLINE_DIR) { $env:DARNER_STREAMLINE_DIR } else {
         @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $darnerHome 'nvidia-sdk\Streamline\bin\x64')) |
-            Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
+            Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
     }
     if (-not $sl) { $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
-    if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
+    if (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
         $settings.DARNER_DLSS = '1'; $settings.DARNER_DLSS_MODE = $Dlss; $settings.DARNER_STREAMLINE_DIR = $sl
@@ -227,7 +227,7 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
 # AMD's FidelityFX DLLs: where DARNER_FIDELITYFX_DIR says, else where Get-AMD-FSR.cmd puts them, else darner.exe's.
 $fx = if ($env:DARNER_FIDELITYFX_DIR) { $env:DARNER_FIDELITYFX_DIR } else {
     @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $darnerHome 'amd-fidelityfx')) |
-        Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
 }
 if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
 if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
@@ -238,7 +238,7 @@ if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).Provider
 if ($FgType -eq 'fsr4') {
     $settings.DARNER_PC_FSR = '1'; $settings.DARNER_FIDELITYFX_DIR = $fx
     $settings.DARNER_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
         Write-Host ((Get-DarnerText 'launcher.sdk.fsr_missing') -f $fx)
         Write-Host (Get-DarnerText 'launcher.sdk.fsr_fetch')
     }
@@ -251,7 +251,7 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
     # console: it needs DLSS for the upscaling.
     $settings.DARNER_FSR_FRAMEGEN = if ($FgType -eq 'fsr4') { '4' } else { '1' }; $settings.DARNER_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
         Write-Host ((Get-DarnerText 'launcher.sdk.fsr3_missing') -f $fx)
         Write-Host (Get-DarnerText 'launcher.sdk.fsr3_fetch')
     }
