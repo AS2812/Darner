@@ -359,7 +359,8 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     let log = log_path();
     *LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = log.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let mut command = Command::new(program);
-    command.arg("preload").arg(folder).arg("--all").env_remove("DARNER_LOG_FILE");
+    // `--all`, or `--used` with DARNER_PRELOAD_EARLY_FIRST=1 (`preload_scope`).
+    command.arg("preload").arg(folder).arg(crate::preload_scope::current_argument()).env_remove("DARNER_LOG_FILE");
     if let Some(log) = &log {
         command.env("DARNER_LOG_FILE", log);
     }
