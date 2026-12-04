@@ -30,7 +30,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     # fast (the default): the fast build in target\fast, roughly 3 minutes from an empty build, but not optimised
     # as one unit; release: the fully optimised one, 10-15 minutes to build, for performance tests;
-    # fullrelease: release with profile-guided optimisation (scripts\pgo.ps1) in target\pgo, made over two
+    # fullrelease: release with profile-guided optimisation (scripts\pgo.ps1) in target\fullrelease, made over two
     # starts: the first plays an instrumented build that records the profile, the next builds with it.
     [ValidateSet('diag', 'fast', 'release', 'fullrelease')][string]$Build = 'fast',
     # The build's darner.exe and darner.pdb deleted before it is built; with fullrelease, also the recorded
@@ -399,23 +399,60 @@ if ($Build -eq 'fast') {
         'which can take over 1 hour to run') -ForegroundColor Yellow
 } elseif ($Build -eq 'fullrelease') {
     # Said before the build, as its first start alone can be an hour of building and recording.
-    Write-Host ('This is a fullrelease build (target/pgo): it generates a completely optimized' + "`n" +
+    Write-Host ('This is a fullrelease build (target/fullrelease): it generates a completely optimized' + "`n" +
         'build, laid out by how the game runs (profile-guided optimization), for releases' + "`n" +
         'for public consumption. It takes a long time: an instrumented build and a recorded' + "`n" +
         'run first, then a build that can take over 1 hour. For performance testing, use' + "`n" +
         'a release build (-Build release, 10-15 minutes); for normal development, use' + "`n" +
         'the fast build (the default, no -Build).') -ForegroundColor Yellow
 }
-# fullrelease has a folder of its own: its builds use other compiler flags (pgo.ps1's RUSTFLAGS), and in
-# target\release each -Build release and fullrelease start would rebuild everything the other made.
-$darner = Join-Path $repo $(if ($Build -eq 'fullrelease') { 'target\pgo\release\darner.exe' } else { "target\$Build\darner.exe" })
+# fullrelease has folders of its own, one per stage: each builds with other compiler flags (pgo.ps1's RUSTFLAGS),
+# and in one folder each would rebuild everything the other made; in target\release, so would every -Build
+# release start. Stage 1 (instrumented) in target\pgo-stage1, stage 2 (the optimised exe) in target\fullrelease.
+$pgoStage1Dir = Join-Path $repo 'target\pgo-stage1'
+$pgoStage2Dir = Join-Path $repo 'target\fullrelease'
+$darner = if ($Build -eq 'fullrelease') { Join-Path $pgoStage2Dir 'release\darner.exe' } else { Join-Path $repo "target\$Build\darner.exe" }
 $pgoTraining = $false
+$pgoStage2 = $false
+# fullrelease's stage 2, run straight after stage 1's recorded run or at a start that finds the profile
+# recorded: built with the profile, then where the exe is and a command to try it. The game is not
+# started: a build for release is not played from here, it is the file to hand out (2026-12-04).
+function Complete-FullRelease {
+    # The game's switches from stage 1 are left in this window; the build reads none of them
+    # (DARNER_BUILD_NAME only), but stage 2 is built as from a clean window all the same.
+    Get-ChildItem Env:DARNER_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'DARNER_HOME', 'DARNER_CONFIG' } |
+        ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    Remove-Item Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
+    # Before stage 2, whose own output is too long to find this in afterwards. rustc warns "function control
+    # flow change detected (hash mismatch)" for each function changed since stage 1 recorded the profile,
+    # and builds those without it.
+    Write-Host (Get-DarnerText 'launcher.build.pgo_hash_mismatch') -ForegroundColor Yellow
+    $began = Get-Date
+    $final = Join-Path $pgoStage2Dir 'release\darner.exe'
+    Push-Location $repo
+    try { & (Join-Path $PSScriptRoot 'pgo.ps1') use -TargetDir $pgoStage2Dir; $built = $true }
+    catch { Write-Host "$_"; $built = $false }
+    finally { Pop-Location }
+    if (-not $built) { Write-Host ((Get-DarnerText 'launcher.build.failed') -f $final); exit 1 }
+    if (-not (Test-Path -LiteralPath $final)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $final); exit 1 }
+    # The command takes the game's exe, not its folder (darner play does not look inside a folder).
+    $game = $Exe
+    if (Test-Path -LiteralPath $game -PathType Container) { $game = Join-Path $game 'game_scarlett_master.exe' }
+    if (Test-Path -LiteralPath $game) { $game = (Resolve-Path -LiteralPath $game).ProviderPath }
+    Write-Host ''
+    Write-Host ((Get-DarnerText 'launcher.build.pgo_done') -f $final, ((Get-Date) - $began).TotalMinutes) -ForegroundColor Green
+    Write-Host "  & '$final' play '$game'"
+    exit 0
+}
 if ($Rebuild) {
-    # -Rebuild: this build's exe and pdb go first; with fullrelease the recorded profile too (target\pgo-data:
-    # the game's world-*.profraw, the merged profile and the helpers' others\), so stage 1 runs again. For a
-    # profile the code has since moved away from (the "hash mismatch" warnings of stage 2).
-    $gone = @($darner, [IO.Path]::ChangeExtension($darner, 'pdb'))
-    if ($Build -eq 'fullrelease') { $gone += Join-Path $repo 'target\pgo-data' }
+    # -Rebuild: this build's exe and pdb go first. With fullrelease, everything of it: both stages' folders
+    # whole, the recorded profile (target\pgo-data: the game's world-*.profraw, the merged profile and the
+    # helpers' others\) and target\pgo (both stages shared it until 2026-12-04), so stage 1 is built and
+    # recorded again from nothing. For a profile the code has since moved away from (the "hash mismatch"
+    # warnings of stage 2).
+    $gone = if ($Build -eq 'fullrelease') {
+        @($pgoStage1Dir, $pgoStage2Dir, (Join-Path $repo 'target\pgo-data'), (Join-Path $repo 'target\pgo'))
+    } else { @($darner, [IO.Path]::ChangeExtension($darner, 'pdb')) }
     foreach ($item in $gone) {
         if (-not (Test-Path -LiteralPath $item)) { continue }
         try { Remove-Item -LiteralPath $item -Recurse -Force -ErrorAction Stop; Write-Host "Rebuild: deleted $item" }
@@ -449,16 +486,14 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
                 if ($LASTEXITCODE -ne 0) { throw "rustup component add llvm-tools failed ($LASTEXITCODE)" }
             }
             $pgo = Join-Path $PSScriptRoot 'pgo.ps1'
-            $pgoTarget = Join-Path $repo 'target\pgo'
             if (Get-ChildItem (Join-Path $repo 'target\pgo-data') -Filter 'world-*.profraw' -ErrorAction SilentlyContinue) {
-                # Before stage 2, whose own output is too long to find this in afterwards. rustc warns
-                # "function control flow change detected (hash mismatch)" for each function changed since
-                # stage 1 recorded the profile, and builds those without it.
-                Write-Host (Get-DarnerText 'launcher.build.pgo_hash_mismatch') -ForegroundColor Yellow
-                & $pgo use -TargetDir $pgoTarget
+                # Recorded already (stage 2 not done, or done and this start looks again): stage 2, below.
+                $pgoStage2 = $true
             }
             else {
-                & $pgo instrument -TargetDir $pgoTarget
+                & $pgo instrument -TargetDir $pgoStage1Dir
+                # This start plays stage 1's instrumented exe; stage 2's is built after it.
+                $darner = Join-Path $pgoStage1Dir 'release\darner.exe'
                 $pgoTraining = $true
             }
             $global:LASTEXITCODE = 0   # pgo.ps1 throws when a step fails
@@ -470,6 +505,7 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
     finally { Pop-Location }
     # A failed build leaves the last darner.exe in place: started anyway, it would play the old code.
     if ($LASTEXITCODE -ne 0) { Write-Host ((Get-DarnerText 'launcher.build.failed') -f $darner); exit 1 }
+    if ($pgoStage2) { Complete-FullRelease }
     if (-not (Test-Path $darner)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $darner); exit 1 }
 }
 elseif (-not (Test-Path $darner)) {
@@ -623,10 +659,13 @@ finally { Pop-Location; $writer.Dispose(); Close-PreloadWindow $preloadWindow }
 if ($pgoTraining) {
     # Said either way, so a start that recorded nothing is not taken for one that did.
     if (Get-ChildItem $pgoData -Filter 'world-*.profraw' -ErrorAction SilentlyContinue) {
+        # Stage 2 straight away: the run needed nobody, so the whole fullrelease needs nobody.
         Write-Host (Get-DarnerText 'launcher.build.pgo_recorded') -ForegroundColor Yellow
+        Complete-FullRelease
     }
     else {
         Write-Host (Get-DarnerText 'launcher.build.pgo_not_recorded') -ForegroundColor Yellow
+        exit 1
     }
 }
 # What `darner run` returned: a title that failed is a failed start for whoever called this script.

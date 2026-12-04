@@ -293,9 +293,9 @@ does not start the previous `darner.exe`.
 The build script runs a 'fast' build unless told otherwise. It uses every
 core on your machine, and skips optimising the whole program as one unit. This
 takes roughly 3 minutes from an empty build, instead of 10-15 minutes
-for a release build. The fast build will run slightly
-slower than a release build, so ensure that you do not run any performance
-checks against a fast build, only release (or fullrelease)
+for a release build. The fast build will run slightly slower than a release
+build, so any performance checks against a fast build will not be accurate.
+Run performance testing against release (or fullrelease) builds only.
 
 There is a reminder for this displayed at the start of a build, to avoid
 confusion and mismatched performance tests.
@@ -310,7 +310,7 @@ which can take over 1 hour to run
 ```
 
 The release build optimises the whole program as one unit, on one core at
-the end, which takes 10-15 minutes, most of it required after any change.
+the end, which takes 10-15 minutes.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build release
@@ -320,7 +320,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games
 |---|---|---|---|
 | fast (the script's default) | `cargo build --locked --profile fast -p darner` | `target\fast\darner.exe` | playing, development, testing |
 | release | `cargo build --release --locked -p darner` | `target\release\darner.exe` | the fully optimised game, frame rates, performance reports |
-| fullrelease | `scripts\pgo.ps1` (instrument, a recorded run, then use) | `target\pgo\release\darner.exe` | release with profile-guided optimisation |
+| fullrelease | `scripts\pgo.ps1` (instrument, a recorded run, then use) | `target\fullrelease\release\darner.exe` (stage 1's instrumented exe in `target\pgo-stage1`) | release with profile-guided optimisation |
 
 The builds are kept apart, so switching does not throw another away, and
 they share the shader cache. The script runs the build's command at every
@@ -328,10 +328,10 @@ start, so it is never out of date.
 `PLAY_FRAMEGEN.cmd` and `PLAY_FACES_FIX.cmd` still use the release build.
 
 The fullrelease build is the release build laid out by how the game actually
-runs (profile-guided optimisation, `scripts\pgo.ps1`): the completely
+runs (profile-guided optimisation, `scripts\pgo.ps1`), and is the completely
 optimised build, for releases for public consumption. It is not needed for
-anything else: use the release build for performance testing, and the fast
-build for normal development.
+anything else: use the normal release build for performance testing, and
+the fast build for normal development.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build fullrelease
@@ -340,7 +340,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games
 Each start with it displays a reminder before building:
 
 ```
-This is a fullrelease build (target/pgo): it generates a completely optimized
+This is a fullrelease build (target/fullrelease): it generates a completely optimized
 build, laid out by how the game runs (profile-guided optimization), for releases
 for public consumption. It takes a long time: an instrumented build and a recorded
 run first, then a build that can take over 1 hour. For performance testing, use
@@ -352,7 +352,7 @@ It needs `llvm-profdata` from Rust's `llvm-tools`. The script installs them
 (`rustup component add llvm-tools`) if they are missing, before it builds
 anything.
 
-It takes two starts:
+It runs in two stages, one after the other, from one start:
 
 1. **Recording the profile.** The first start builds an instrumented exe (as
    long as a release build) and plays it. It runs much slower while it
@@ -368,12 +368,23 @@ It takes two starts:
    longer with this build, so the whole run is about 8 minutes. The console
    counts down in red (`scheduled exit in 270 s`, every 30 seconds, then each
    of the last 10), and says at the end whether the profile was recorded.
-   Closing the window yourself records nothing, and the next start is this
-   step again.
-2. **Building with it.** The next start builds the optimised exe from that
-   profile, which can take over 1 hour (most of it on one core), then plays.
-   Later starts rebuild only after a change, but any change in the code costs
-   that build again.
+   Closing the window yourself records nothing: the script stops there, and
+   the next start is this stage again.
+2. **Building with it.** When the profile is recorded, the script goes
+   straight on to build the optimised exe from it, which can take over 1 hour
+   (most of it on one core). It does not start the game: it displays where
+   the exe is and a command to test it, for example:
+
+   ```
+   fullrelease done (stage 2 took N min). The game was not started.
+   The optimised exe: C:\Darner\target\fullrelease\release\darner.exe
+   To test it, run this in PowerShell:
+     & 'C:\Darner\target\fullrelease\release\darner.exe' play 'D:\Games\MyDump\game_scarlett_master.exe'
+   ```
+
+   A start that finds the profile already recorded (stage 2 stopped part
+   way, say) goes straight to this stage. Later starts rebuild only after a
+   change, but any change in the code costs that build again.
 
 Before stage 2 the script displays a warning about this: if the build prints
 warnings like
@@ -383,10 +394,14 @@ warning: darner_gpu.450927a4375bea24-cgu.0: function control flow change detecte
 ```
 
 the code changed on disk since stage 1 recorded the profile, and those
-functions are built without it. Start it again with `-Rebuild`
-(`-Build fullrelease -Rebuild`): that deletes the profile (`target\pgo-data`)
-and the exe, and runs stage 1 again. The fullrelease build has its own folder
-(`target\pgo`), so it never replaces the release build or is replaced by it.
+functions are built without it. One such warning, for `pgo_write_profile`, is
+expected: that function exists only to write the profile in stage 1, so it
+always differs. For any other, start it again with `-Rebuild`
+(`-Build fullrelease -Rebuild`): that deletes both stages' folders and the
+profile (`target\pgo-data`), and starts again from stage 1. The fullrelease build has its own folder
+(`target\pgo-stage1` and `target\fullrelease`, one per stage), so it never
+replaces the release build or is replaced by it. `-Rebuild` deletes both
+folders and the profile.
 
 `-Rebuild` works with every build: it deletes that build's `darner.exe` and
 `darner.pdb` before building (with fullrelease, the profile too). Restarts
@@ -2345,7 +2360,7 @@ folder if you have the Streamline SDK already.
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\darner\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-Build release` | the fully optimised build in `target\release` (10-15 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
-| `-Build fullrelease` | the release build with profile-guided optimisation, in `target\pgo`: the first start records a profile with an instrumented build, the next builds with it (over 1 hour; see *Fast and release builds*) |
+| `-Build fullrelease` | the release build with profile-guided optimisation, in `target\fullrelease`: records a profile with an instrumented build, then builds with it (over 1 hour) and shows the exe and a command to test it, without starting the game; see *Fast and release builds*) |
 | `-Rebuild` | delete the build's `darner.exe` and `darner.pdb` before building; with `-Build fullrelease`, also the recorded profile, so stage 1 runs again (needed after "hash mismatch" warnings) |
 | `-More @{DARNER_X='1'}`, `-More DARNER_X=1` | add or override any switch (the second form where a hashtable cannot be written: PLAY_FRAMEGEN.cmd) |
 

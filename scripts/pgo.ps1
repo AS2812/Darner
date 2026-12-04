@@ -12,7 +12,8 @@
 #       core for 45 to 70 minutes (the plain release build takes 10-15). If it is done in minutes, the
 #       profile did not apply.
 #
-# scripts\build-darner.ps1 -Build fullrelease does all three in target\pgo, over two starts: the first is the
+# scripts\build-darner.ps1 -Build fullrelease does all three, stage 1 in target\pgo-stage1 and stage 2 in
+# target\fullrelease (one -TargetDir each, so neither rebuilds what the other made), over two stages: the first is the
 # instrumented run (it ends itself 300 s after the world is first drawn), the next builds with the profile and
 # plays. Delete target\pgo-data to record a new profile.
 # An exe built here with the profile in target\release is replaced at the next build-darner.ps1 -Build release.
