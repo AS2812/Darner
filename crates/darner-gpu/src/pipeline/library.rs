@@ -739,10 +739,13 @@ fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
     let path = dir.join(LIBRARY_FILE);
     let next = dir.join(NEXT_FILE);
     if next.try_exists()? {
-        let Some(_writer) = writer(dir, std::time::Duration::ZERO) else {
+        // Check the pending file while holding the writer lease.
+        let Some(_writer) = writer(dir, std::time::Duration::ZERO)
+            .filter(|_| !std::fs::metadata(&next).is_ok_and(|meta| meta.is_file() && meta.len() == 0))
+        else {
             return match Blob::read(&next)? {
+                Some(Blob::None) | None => Blob::read(&path),
                 Some(blob) => Ok(Some(blob)),
-                None => Blob::read(&path),
             };
         };
         if next.try_exists()? {
@@ -2334,6 +2337,23 @@ mod tests {
         assert!(blob.bytes().is_empty());
         assert_eq!(save_to, Some(scoped));
         assert!(found);
+    }
+
+    #[test]
+    fn an_empty_pending_library_does_not_replace_the_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&path, b"primary").unwrap();
+        std::fs::write(&next, b"").unwrap();
+
+        let writer = writer(dir.path(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"primary");
+        drop(writer);
+
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"primary");
+        assert_eq!(std::fs::read(&path).unwrap(), b"primary");
+        assert_eq!(std::fs::metadata(&next).unwrap().len(), 0);
     }
 
     #[test]
