@@ -291,6 +291,12 @@ fn parse_specular(set: &str) -> Option<Specular> {
     Some(Specular { share, sky })
 }
 
+/// Whether the reflection stand-in is asked for (`DARNER_AMBIENT_SPECULAR`): only then does
+/// anything follow a dispatch of the miss program.
+pub(crate) fn specular_on() -> bool {
+    specular().is_some()
+}
+
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
     *SET.get_or_init(|| parse_specular(&std::env::var("DARNER_AMBIENT_SPECULAR").unwrap_or_default()))

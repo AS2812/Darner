@@ -677,7 +677,7 @@ For logs and tests:
 
 </details>
 
-<details><summary><b>Lighting and ray tracing</b> (38 settings)</summary>
+<details><summary><b>Lighting and ray tracing</b> (39 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -716,6 +716,7 @@ For logs and tests:
 | `DARNER_MEMORY_NEAR` | 0 = off | on (not set) | *Advanced.* Shaders that walk the game's ray-tracing structures reuse the memory page an earlier read found instead of looking it up again. The data is the same; 0 is for measuring the lookups. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | On is faster; not measured. |
 | `DARNER_MEMORY_NO_WAIT` | 0, 1 (1 = on) | off (not set) | *Advanced.* When ray-tracing memory read by address is checked for changes while another thread is already checking it, the check is put off to a later draw instead of waiting. Memory never taken still waits. | Not measured; meant to cut waiting. |
 | `DARNER_RAYMISS_KEEP` | 0, 1 | not set: runs with ray tracing on, left out with it off | *Advanced.* Without ray tracing, the reflections' 'missed everything' program gave nearly every ray the sky's light, a white grain on floors seen at a low angle, so it is left out then (water keeps its own). With ray tracing on (software or hardware), it runs, so windows and glass facing the sky show the sky instead of black squares (#309). 1 = always, 0 = never. | None measured. |
+| `DARNER_RAYMISS_ESTIMATED` | 1 = on | off (not set) | *Advanced.* With the reflection estimate on (`DARNER_AMBIENT_SPECULAR`), the reflections' 'missed everything' program runs for opaque surfaces too, and the estimate replaces its sky light, so those reflections are not left with old pictures (noise on mirrors, glowing patches on floors). Does nothing without the reflection estimate. | Not measured. |
 | `DARNER_RT_FAULT_KEEP` | 0 = off | on (not set) | *Advanced.* For ray tracing: memory pages that rays found missing are recycled under a budget. 0 uses the old one-time budget of 2,048 pages. | Not measured. |
 | `DARNER_RT_FAULT_MB` | a number of MB | 1024 MB | *Advanced.* For ray tracing: how much memory may hold pages that rays found missing and that are then brought in for the next frame. | Higher uses more memory. |
 | `DARNER_RT_RESOLVE` | 1 = on | off (not set) | *Advanced.* Runs the game's ray-tracing resolve shaders even when ray tracing is off. Without ray tracing they shade nothing and only clog the shader compiler, so they are left out by default. | Slower: more shaders to build. |
