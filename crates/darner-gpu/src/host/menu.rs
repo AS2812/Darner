@@ -31,7 +31,7 @@
 //! key held down repeats.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -101,7 +101,31 @@ const ABOUT_LOGS: [&str; 3] = [
     "NO SAVES, SETTINGS OR GAME FILES GO IN IT.",
 ];
 /// The note while the logs are zipped (on a thread of its own: a large log takes a moment).
-const ZIPPING_LOGS: &str = "ZIPPING THE LOGS: FILE EXPLORER OPENS WITH THE ZIP";
+const ZIPPING_LOGS: &str = "ZIPPING THE LOGS, ONE MOMENT";
+/// The notes when the zip thread is done: the zip is made, no log was found, or it failed.
+const ZIPPED_LOGS: &str = "FILE EXPLORER OPENS WITH THE ZIP";
+const NO_LOGS_FOUND: &str = "NO LOG FOUND: NOTHING WAS ZIPPED";
+/// What the zip thread says when it is done, taken by [`Menu::frame`] into the note.
+static ZIP_DONE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The note for how zipping the logs went; `true`: the zip is made and should be shown.
+fn zip_note(outcome: &std::io::Result<(PathBuf, Vec<String>)>) -> (String, bool) {
+    use std::io::ErrorKind;
+    match outcome {
+        Ok((_, names)) if names.is_empty() => (NO_LOGS_FOUND.to_owned(), false),
+        Ok(_) => (ZIPPED_LOGS.to_owned(), true),
+        Err(e) if e.kind() == ErrorKind::NotFound && e.to_string() == "no logs found" => (NO_LOGS_FOUND.to_owned(), false),
+        Err(e) => {
+            let why = match e.kind() {
+                ErrorKind::PermissionDenied => "ACCESS DENIED",
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "DISK FULL",
+                ErrorKind::NotFound => "A LOG OR FOLDER IS GONE",
+                _ => "SEE THE LOG FILE",
+            };
+            (format!("ZIP FAILED: {why}"), false)
+        }
+    }
+}
 const AUTO_TITLE: &str = "AUTO-DETECT";
 const AUTO_HELP: &str = "UP/DOWN PICK  ENTER SELECTS";
 /// With a pad driving F1 (as IMPORT SAVE's list does).
@@ -3114,16 +3138,23 @@ impl Menu {
         let titles: Vec<_> = crate::save_share::data().into_iter().collect();
         let current = crate::log_zip::current_log();
         let zipping = std::thread::Builder::new().name("darner-log-zip".to_owned()).spawn(move || {
-            match crate::log_zip::make(&home, &titles, current.as_deref()) {
+            // In the game a log is tailed at a lower cap than the command's: the zip is built
+            // in the game's own memory.
+            let outcome = crate::log_zip::make_capped(&home, &titles, current.as_deref(), crate::log_zip::MOST_IN_GAME, crate::log_zip::TAIL);
+            match &outcome {
                 Ok((zip, names)) => {
                     if names.is_empty() {
                         tracing::warn!(zip = %zip.display(), "settings menu: the logs zip holds no log file");
                     }
                     tracing::info!(zip = %zip.display(), files = ?names, "settings menu: logs zipped for a report");
-                    crate::log_zip::show(&zip);
                 }
                 Err(e) => tracing::warn!(error = %e, home = %home.display(), "settings menu: logs not zipped"),
             }
+            let (note, show) = zip_note(&outcome);
+            if let (true, Ok((zip, _))) = (show, &outcome) {
+                crate::log_zip::show(zip);
+            }
+            *ZIP_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
         });
         self.note = match zipping {
             Ok(_) => ZIPPING_LOGS,
@@ -3578,6 +3609,10 @@ impl Menu {
     /// A frame was presented: the keys, mouse clicks, cursor hover, and wheel notches since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
+        if let Some(done) = ZIP_DONE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.note = done;
+            self.changed = true;
+        }
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
@@ -4770,7 +4805,7 @@ mod tests {
         assert_eq!(tr(ACTIONS[IMPORT]), "IMPORT SAVE (PICK FROM SAVES)");
         assert_eq!(tr(ACTIONS[LOGS]), "ZIP LOGS FOR A BUG REPORT");
         let pick = [PICK_TITLE, PICK_HINT, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
-        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&ABOUT_LOGS).chain(&pick).chain(&[CONFIRM_CLEAR, ZIPPING_LOGS]).map(|line| menu_text(line)) {
+        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&ABOUT_LOGS).chain(&pick).chain(&[CONFIRM_CLEAR, ZIPPING_LOGS, ZIPPED_LOGS, NO_LOGS_FOUND, "ZIP FAILED: A LOG OR FOLDER IS GONE"]).map(|line| menu_text(line)) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(drawable(line), "{line}");
         }
@@ -5638,6 +5673,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "Y = F\nSensitivity = 0.135\nLB = Tab\n");
         assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_zip_note_says_how_it_went() {
+        use std::io::{Error, ErrorKind};
+        let ok = Ok((PathBuf::from("a.zip"), vec!["x.log".to_owned()]));
+        assert_eq!(zip_note(&ok), (ZIPPED_LOGS.to_owned(), true));
+        let empty = Ok((PathBuf::from("a.zip"), Vec::new()));
+        assert_eq!(zip_note(&empty), (NO_LOGS_FOUND.to_owned(), false));
+        assert_eq!(zip_note(&Err(Error::new(ErrorKind::NotFound, "no logs found"))), (NO_LOGS_FOUND.to_owned(), false));
+        for (kind, text) in [(ErrorKind::PermissionDenied, "ZIP FAILED: ACCESS DENIED"), (ErrorKind::NotFound, "ZIP FAILED: A LOG OR FOLDER IS GONE"), (ErrorKind::Other, "ZIP FAILED: SEE THE LOG FILE")] {
+            let (note, show) = zip_note(&Err(Error::new(kind, "x")));
+            assert_eq!((note.as_str(), show), (text, false));
+            assert!(note.len() <= COLUMNS as usize && drawable(&note));
+        }
     }
 
     /// The scales the box is checked at: the override's least, where the box stops getting

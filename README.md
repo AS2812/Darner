@@ -22,7 +22,9 @@ early development: one game runs so far, and compatibility with others varies.
 > Either way File Explorer opens on `darner-logs-<date>-<time>.zip` in
 > `%LOCALAPPDATA%\darner\reports\`: **attach that zip**. It holds the newest play
 > log and crash logs listed below, packed to about a tenth of their size, and
-> nothing else (no saves, settings or game files).
+> nothing else (no saves, settings or game files). The user folder in paths is
+> written as `%USERPROFILE%`; short `NAME~1` paths and the user name elsewhere in
+> the text are not replaced, so look through the logs before you post them.
 >
 > If that does not work, attach **both** logs by hand. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer for the default paths below. With `DARNER_HOME` set,

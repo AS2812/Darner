@@ -14,8 +14,9 @@
 //!
 //! Nothing else: no saves, settings, shaders or game files. A file over [`MOST`] is cut to
 //! its last [`TAIL`] bytes (the end holds the crash) and `README.txt` in the zip says so. In
-//! the zipped copies the user's folder (`%USERPROFILE%`) is written as `%USERPROFILE%`, so
-//! the user name stays out of a public report (README.txt says so). The zip's name keeps clear of the words
+//! the zipped copies the user folder in paths (`%USERPROFILE%`) is written as `%USERPROFILE%`
+//! (README.txt says so). That is all: 8.3 short paths (`NAME~1`) and the user name outside a
+//! path stay as they are, so look through a log before posting it. The zip's name keeps clear of the words
 //! the issue tracker's spam check takes for a tool (`.github/workflows/spam.yml`).
 
 use crate::zip;
@@ -24,6 +25,9 @@ use std::path::{Path, PathBuf};
 
 /// The largest log put in the zip whole; a bigger one gets only its last [`TAIL`] bytes.
 pub const MOST: u64 = 200 << 20;
+/// The cap in the game, where the zip is built in the game's own memory (the log is read
+/// whole, then copied again by [`hide_profile`]): a log over this gets its last [`TAIL`] bytes.
+pub const MOST_IN_GAME: u64 = 64 << 20;
 /// How much of the end of a log over [`MOST`] goes in the zip (the crash is at the end).
 pub const TAIL: u64 = 64 << 20;
 /// Deflate's strongest level: logs are text, packed once and read once.
@@ -99,13 +103,14 @@ fn zip_name((y, mo, d, h, mi, s): (u16, u16, u16, u16, u16, u16)) -> String {
     format!("darner-logs-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.zip")
 }
 
-/// What [`hide_profile`] writes for the user's folder, and for the user name in a path.
+/// What [`hide_profile`] writes for the user's folder in a path, and for the name in `Users\<name>`.
 const PROFILE: &[u8] = b"%USERPROFILE%";
 const NAME: &[u8] = b"%USERNAME%";
 
 /// `text` with the user's folder `profile` (`C:\Users\<name>`, as `\`, `/` or `\\`, any case)
 /// written as `%USERPROFILE%`, and `Users\<name>` without the drive as `Users\%USERNAME%`:
-/// the user name stays out of a report posted in public. Only a whole name is taken
+/// the user folder stays out of the paths in a report posted in public (not 8.3 short paths,
+/// not the name elsewhere in the text). Only a whole name is taken
 /// (`<name>2` is another user's). `None`: nothing to hide.
 fn hide_profile(text: &[u8], profile: &str) -> Option<Vec<u8>> {
     let profile = profile.trim_end_matches(['\\', '/']);
@@ -178,7 +183,7 @@ fn write(files: &[(String, PathBuf)], reports: &Path, name: &str, when: (u16, u1
         entries.push((inside.clone(), data));
     }
     if hidden {
-        notes.push_str("The user's folder is written as %USERPROFILE% (and the user name in a path as %USERNAME%) in these copies; the logs on the PC are unchanged.\r\n");
+        notes.push_str("The user folder in paths is written as %USERPROFILE% (and Users\\<name> as Users\\%USERNAME%) in these copies; the logs on the PC are unchanged. Short 8.3 paths (NAME~1) and the user name outside a path are not replaced: look through the logs before you post them.\r\n");
     }
     if !notes.is_empty() {
         entries.push(("README.txt".to_owned(), notes.into_bytes()));
@@ -197,11 +202,16 @@ fn write(files: &[(String, PathBuf)], reports: &Path, name: &str, when: (u16, u1
 /// Zips the logs for a report into `<home>\reports` (see the module's notes). The zip and
 /// what is in it, by name.
 pub fn make(home: &Path, titles: &[PathBuf], current: Option<&Path>) -> io::Result<(PathBuf, Vec<String>)> {
+    make_capped(home, titles, current, MOST, TAIL)
+}
+
+/// [`make`] with the cap `most` and the tail `tail` of a log over it.
+pub fn make_capped(home: &Path, titles: &[PathBuf], current: Option<&Path>, most: u64, tail: u64) -> io::Result<(PathBuf, Vec<String>)> {
     let files = pick(home, titles, current);
     let t = crate::save_share::now();
     let name = zip_name((t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond));
     let profile = std::env::var("USERPROFILE").ok();
-    write(&files, &home.join("reports"), &name, crate::save_share::dos_now(), profile.as_deref(), MOST, TAIL)
+    write(&files, &home.join("reports"), &name, crate::save_share::dos_now(), profile.as_deref(), most, tail)
 }
 
 /// Opens File Explorer on the folder of `zip`, with it picked.
@@ -294,6 +304,18 @@ mod tests {
         assert!(data.ends_with(b"line 0399\n"));
         assert_eq!(back[1].0, "README.txt");
         assert!(String::from_utf8_lossy(&back[1].1).starts_with("darner-play-big.log: "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_in_game_cap_is_lower_than_the_commands() {
+        const { assert!(MOST_IN_GAME < MOST && MOST_IN_GAME >= TAIL) };
+        let dir = folder("ingame");
+        let log: Vec<u8> = (0..400).flat_map(|i| format!("line {i:04}\n").into_bytes()).collect();
+        put(&dir.join("logs/darner-play-1.log"), &log, 0);
+        let (zip, _) = make_capped(&dir, &[], None, 1000, 100).unwrap();
+        let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
+        assert!(back[0].1.len() <= 100 && back[1].0 == "README.txt");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
