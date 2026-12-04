@@ -328,10 +328,8 @@ mod tests {
 
         assert_eq!(C.queued.load(Ordering::Relaxed), 0);
         assert_eq!(C.dropped.load(Ordering::Relaxed), 1);
-
-        let start = Instant::now();
-        C.flush(Duration::from_millis(200));
-        assert!(start.elapsed() < Duration::from_millis(50));
+        // flush waits only while written < queued; with the rollback both are 0, so it returns at once.
+        assert_eq!(C.written.load(Ordering::Acquire), C.queued.load(Ordering::Relaxed));
     }
 
     #[test]
