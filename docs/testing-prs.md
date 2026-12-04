@@ -23,7 +23,7 @@ Open PowerShell, paste these three lines and wait for each one to finish:
 ```powershell
 winget install --id Git.Git -e --accept-source-agreements --accept-package-agreements
 winget install --id Rustlang.Rustup -e --accept-source-agreements --accept-package-agreements
-winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements --override "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
 The last line adds "Desktop development with C++" to the Build Tools; without
@@ -33,20 +33,32 @@ and `cargo` are not found. The Rust version Darner needs is pinned in
 
 ## 2. Get the pull request
 
-In the new window, go to a folder with a few GB free and paste, with the
-number and the hash filled in:
+In the new window, go to a folder with a few GB free. Put the number and the
+hash in the second line, then paste the whole block at once:
 
 ```powershell
-git clone https://git.gtahub.st/TrustNo1/Darner darner-pr<N>
-cd darner-pr<N>
-git fetch origin refs/pull/<N>/head
-git checkout <COMMIT>
+& {
+$pr = '<N>'; $commit = '<COMMIT>'
+git clone https://git.gtahub.st/TrustNo1/Darner "darner-pr$pr"
+if ($LASTEXITCODE) { 'Stopped: clone failed. Is there a darner-pr folder here already?'; return }
+cd "darner-pr$pr" -ErrorAction Stop
+git fetch origin "refs/pull/$pr/head"
+if ($LASTEXITCODE) { 'Stopped: fetch failed.'; return }
+git checkout $commit
+if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $commit) { 'Stopped: the PR changed after review. Wait for a new verified commit.'; return }
 .\Get-NVIDIA-DLSS.cmd
+}
 ```
 
-If `git checkout` says **"reference is not a tree"**, the pull request was
-changed after the commit was verified. Stop there and wait for a new verified
-commit.
+The block stops at the first step that fails, so nothing runs on the wrong
+code. If it prints a line starting with **"Stopped:"**, don't go on to step 3:
+
+- "clone failed": a `darner-pr<N>` folder is already there. Delete it, or test
+  in another folder.
+- "the PR changed after review": the verified commit is no longer in the pull
+  request. Wait for a new verified commit.
+
+Git prints a note about a "detached HEAD" after the checkout. That is expected.
 
 ## 3. Build and play
 
@@ -56,8 +68,8 @@ Put the path to **your own** `game_scarlett_master.exe` in this line:
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More '<SWITCH>'
 ```
 
-On an AMD or Intel card, leave out `.\Get-NVIDIA-DLSS.cmd` in step 2 and add
-`-Dlss off` to this line: DLSS needs an NVIDIA card, and without its files the
+On an AMD or Intel card, delete the `.\Get-NVIDIA-DLSS.cmd` line from the
+block in step 2 and add `-Dlss off` to this line: DLSS needs an NVIDIA card, and without its files the
 script says so and plays without it.
 
 The first start builds Darner, which takes a few minutes; later starts are
