@@ -491,6 +491,10 @@ fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bo
 }
 
 impl Pending {
+    fn queues_early_as_screen(&self) -> bool {
+        self.screen && screens_first() && screen_early()
+    }
+
     /// Whether a compile the memory guard put off waits for its time to be
     /// tried again.
     fn retry_waits(&self) -> bool {
@@ -1110,7 +1114,7 @@ fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    let screen = p.screen && screens_first() && screen_early();
+    let screen = p.queues_early_as_screen();
     if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
@@ -1781,7 +1785,7 @@ impl Queue {
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let slow = slow_limit() != usize::MAX
             && super::library::slow(&p.key)
-            && !(p.screen && screen_early());
+            && !p.queues_early_as_screen();
         self.push_as(p, priority, slow)
     }
 
@@ -1797,7 +1801,7 @@ impl Queue {
         if priority == REQUESTED || !slow {
             self.others_at = Some(Instant::now());
         }
-        if p.screen && screens_first() && screen_early() {
+        if p.queues_early_as_screen() {
             // In the screen list since its creation.
             if prev == NOT_QUEUED {
                 self.screen.push_back(p.clone());
