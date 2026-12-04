@@ -20102,15 +20102,18 @@ impl Host {
         });
         // The composer's work: the base plane's view format, and the overlay
         // if there is one (both must be views a shader can read).
+        let exposure_on = output_format.is_none() && crate::compose::exposure_active();
         let planes = match (base_view, over) {
             (Some(base_fmt), Some(over)) => Some((base_fmt, Some(over))),
             (Some(base_fmt), None) if !placement[0].is_whole(desc.Width, desc.Height) => Some((base_fmt, None)),
+            // DARNER_EXPOSURE: a whole plane is drawn, not copied (a linear float plane by the single-plane composer).
+            (Some(base_fmt), None) if exposure_on && !crate::compose::exposure_uses_single(base_fmt) => Some((base_fmt, None)),
             _ => None,
         };
         // A single plane the swap chain cannot take as it is (a sampleable
         // R11G11B10_FLOAT or R9G9B9E5) is drawn by the compositor, alone, in
         // its view format.
-        let single = (planes.is_none() && swap_format(desc.Format).is_none())
+        let single = (planes.is_none() && (swap_format(desc.Format).is_none() || exposure_on))
             .then(|| crate::compose::view(&desc))
             .flatten();
         // The scene's own format, with or without the interface over it: an

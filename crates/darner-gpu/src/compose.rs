@@ -41,6 +41,19 @@ pub(crate) fn exposure_scale(ev: f32) -> f32 {
     ev.exp2()
 }
 
+/// Whether the exposure offset is active: every present path then draws the picture
+/// instead of copying it (a scale of 1 leaves the copy as it was).
+pub(crate) fn exposure_active() -> bool {
+    exposure_scale(exposure_ev()) != 1.0
+}
+
+/// How a whole, overlay-free plane of view format `view` is shown while the exposure
+/// is active: a linear float plane is drawn alone and unclamped (`ps_single`); any other
+/// goes through the plane composer (`ps`, with the SDR or PQ maths).
+pub(crate) fn exposure_uses_single(view: DXGI_FORMAT) -> bool {
+    view == DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
 /// Where a plane is shown: its source rectangle (pixels of its texture,
 /// left, top, right, bottom; `None`: all of it) and its place on the screen
 /// (fractions of it, the same order; `None`: all of it), as
@@ -173,7 +186,17 @@ float4 ps(V v) : SV_Target {
 // would show (a float swap chain keeps values above one).
 [RootSignature(RS)]
 float4 ps_single(V v) : SV_Target {
-    return float4(scene.SampleLevel(smooth_, v.uv, 0).rgb, 1);
+    float3 c = scene.SampleLevel(smooth_, v.uv, 0).rgb;
+    // DARNER_EXPOSURE: the same offset as in `ps` and `ps_pq`. The plane is linear light
+    // (a float format), so it is a plain multiply, unclamped; a PQ output is decoded,
+    // scaled and encoded.
+    if (pq != 0) {
+        return float4(clean(linear_to_pq(pq_to_linear(clean(c)) * exposure)), 1);
+    }
+    if (exposure != 1.0) {
+        c *= exposure;
+    }
+    return float4(c, 1);
 }
 "#;
 
@@ -437,6 +460,21 @@ mod exposure_tests {
         assert!(SOURCE.contains("float exposure;"));
         assert!(SOURCE.contains("pq_to_linear(clean(s.rgb)) * exposure"));
         assert!(SOURCE.contains("if (exposure != 1.0)"));
+    }
+
+    #[test]
+    fn single_plane_shader_applies_exposure() {
+        let start = SOURCE.find("float4 ps_single").expect("ps_single");
+        let body = &SOURCE[start..];
+        assert!(body.contains("* exposure"));
+        assert!(body.contains("pq_to_linear(clean(c)) * exposure"));
+    }
+
+    #[test]
+    fn exposure_picks_the_drawing_format_path() {
+        assert!(exposure_uses_single(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(!exposure_uses_single(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!exposure_uses_single(DXGI_FORMAT_R10G10B10A2_UNORM));
         assert!(SOURCE.contains("num32BitConstants=21"));
         assert_eq!(CONSTANTS, 21);
     }
