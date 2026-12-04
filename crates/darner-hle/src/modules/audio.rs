@@ -612,7 +612,9 @@ impl Xma {
             },
         });
         drop(slot);
-        wake_decoder(index);
+        if !wake_decoder() {
+            self.pump_voice(index);
+        }
     }
 
     fn disable(&self, index: u32) {
@@ -661,7 +663,9 @@ impl Xma {
             t.partial_takes += u32::from(blocks < size);
         }
         drop(slot);
-        wake_decoder(index);
+        if !wake_decoder() {
+            self.pump_voice(index);
+        }
     }
 
     /// Fills one enabled context's output as far as it has room.
@@ -918,7 +922,7 @@ fn voice_log(xma: &Xma) {
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
-fn wake_decoder(index: u32) {
+fn wake_decoder() -> bool {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     let decoder = DECODER.get_or_init(|| {
         let priority = std::env::var("DARNER_XMA_PRIORITY")
@@ -951,8 +955,9 @@ fn wake_decoder(index: u32) {
     });
     if let Some(decoder) = decoder {
         decoder.unpark();
+        true
     } else {
-        xma().pump_voice(index);
+        false
     }
 }
 
