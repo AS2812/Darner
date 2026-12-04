@@ -1516,7 +1516,7 @@ For logs and tests:
 | `DARNER_ASYNC_LOG` | 1 = on | off (not set) | Writes a log line each time the game starts, finishes and hands back one of its background (async) system calls, and names calls that stay pending too long. For tracking down hangs. |
 | `DARNER_ASYNC_LOG_MS` | a number of milliseconds | 5000 ms | With DARNER_ASYNC_LOG=1: how long a background call may stay pending before the log names it. |
 | `DARNER_BARRIER_STATS` | 1 = on | off (not set) | Logs the program's GPU barriers by kind, and how many of the game's waits for earlier shader writes were provably unneeded. |
-| `DARNER_BENCH_CSV` | a file path | not set | Writes every frame's number, time since start, frame time and draw count to a new CSV file at that path, for benchmarks. The file must not exist yet. |
+| `DARNER_BENCH_CSV` | a file path | not set | Writes one row per rendered frame to a new CSV file at that path, for benchmarks: frame time, draws, where the time went (layer, card), texture queue and memory, about 100 columns, listed at the top of `crates/darner-gpu/src/bench.rs`. The file must not exist yet. |
 | `DARNER_BOOK` | 0 = off | on whenever DARNER_D3D12_DRED or DARNER_SLOT_CHECK is on | Keeps a record of every card memory allocation, so a device loss (driver reset) report can name what was at the faulting address. 0 keeps none. Decoding is for AMD cards; on others nothing is named. Only in diagnostics builds, not in the release darner.exe. |
 | `DARNER_BVH_TRACE` | 1 = on | off (not set) | Logs the ray-tracing structure copies whose size never arrived or was stale, and copies that landed on top of others. |
 | `DARNER_CALL_STATS` | 1 = on | off (not set) | Counts the game's drawing calls by kind and how long they take, for the log. Only in diagnostics builds, not in the release darner.exe. |
@@ -2306,6 +2306,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
+- [docs/ab-testing.md](docs/ab-testing.md): how to A/B a change and measure a
+  frame-rate difference in a way others can repeat.
 - [docs/unified-memory-classes.md](docs/unified-memory-classes.md): copy-back
   by memory class (opt-in switches that skip copying back what the title does
   not read).
