@@ -395,7 +395,7 @@
     "menu.setting.constants_after_placed_copies.help.2": "减少等待。部分电脑会更快。",
     "menu.setting.constants_heap_in_place": "常量堆就地存放",
     "menu.setting.constants_heap_in_place.help.1": "条件允许时直接使用游戏的小型图形堆。",
-    "menu.setting.constants_heap_in_place.help.2": "实验选项，默认开启，RTX 30 系列除外。",
+    "menu.setting.constants_heap_in_place.help.2": "实验选项，默认关闭：关闭时不整理该堆，不会就地存放。",
     "menu.setting.constants_heap_in_place.help.3": "若画面异常，请关闭。",
     "menu.setting.controls": "操作",
     "menu.setting.controls.help.1": "自动模式通常显示手柄提示。启用键鼠时，",
