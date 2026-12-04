@@ -274,12 +274,20 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mut todo = all;
     for round in 1..=ROUNDS {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
-        let next = AtomicUsize::new(0);
+        let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let answered = Mutex::new(HashSet::<usize>::new());
+        let threads = jobs.min(chunks.len());
         std::thread::scope(|s| {
-            for _ in 0..jobs.min(chunks.len()) {
+            for _ in 0..threads {
                 s.spawn(|| {
-                    'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let slot = slots.fetch_add(1, Ordering::Relaxed);
+                    // Parked here while paused or over the preload's limit (off unless
+                    // DARNER_PRELOAD_CONTROLS=1): no chunk is taken and no child started, so
+                    // the silent-child watchdog has nothing to time.
+                    'chunks: while let Some(&chunk) = {
+                        crate::preload_gate::wait_turn(slot, threads);
+                        chunks.get(next.fetch_add(1, Ordering::Relaxed))
+                    } {
                         let mut rest = chunk;
                         let mut failed_starts = 0;
                         while !rest.is_empty() {
@@ -634,7 +642,11 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             spawn_library_worker(s, t, move || {
                 let _gone = WorkerGone(alive);
                 let each = |_: usize, came: Option<(f64, bool)>| {
-                    let Some((_, there)) = came else { return };
+                    let Some((_, there)) = came else {
+                        // Before the next pipeline (DARNER_PRELOAD_CONTROLS=1 only).
+                        crate::preload_gate::wait_turn(t, threads);
+                        return;
+                    };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     throttle.line(n);

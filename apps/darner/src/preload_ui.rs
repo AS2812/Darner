@@ -18,12 +18,14 @@
 //! Drawn by hand with GDI in the project's colours, so it needs no manifest and no common
 //! controls.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::preload_gate::{self, Control};
 
 /// How the preload ended.
 pub(crate) enum Outcome {
@@ -104,6 +106,28 @@ static ENDED: AtomicBool = AtomicBool::new(false);
 static CHOICE: AtomicU8 = AtomicU8::new(0);
 /// The button under the pointer: 0 none, 1 play now, 2 quit.
 static HOVER: AtomicU8 = AtomicU8::new(0);
+/// The preload's controls (`DARNER_PRELOAD_CONTROLS=1`): the pipe to its stdin, the load
+/// asked for in percent, and whether it is paused. Only the window changes them.
+static CONTROL: Mutex<Option<ChildStdin>> = Mutex::new(None);
+static LOAD: AtomicUsize = AtomicUsize::new(100);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Tells the preload (one line on its stdin). A preload that is gone is not an error here.
+fn send(control: Control) {
+    if let Some(pipe) = CONTROL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = writeln!(pipe, "{}", control.line()).and_then(|()| pipe.flush());
+    }
+}
+
+/// A preset button or the pause button was pressed.
+fn control(what: Control) {
+    match what {
+        Control::Limit(p) => LOAD.store(p, Ordering::Relaxed),
+        Control::Pause => PAUSED.store(true, Ordering::Relaxed),
+        Control::Go => PAUSED.store(false, Ordering::Relaxed),
+    }
+    send(what);
+}
 
 fn progress() -> Progress {
     PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -355,6 +379,9 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     ENDED.store(false, Ordering::Relaxed);
     SAVED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
+    let controls = preload_gate::enabled();
+    LOAD.store(preload_gate::start_percent(), Ordering::Relaxed);
+    PAUSED.store(false, Ordering::Relaxed);
     // Its own log, for a player to attach; the start's log is the title's.
     let log = log_path();
     *LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = log.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
@@ -364,12 +391,17 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     if let Some(log) = &log {
         command.env("DARNER_LOG_FILE", log);
     }
+    if controls {
+        // The window's buttons write their lines here.
+        command.stdin(Stdio::piped());
+    }
     // stderr too: the log lines (`compile memory`, a save skipped) come there.
     let child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(child) => child,
         Err(e) => return Outcome::Finished(Err(e)),
     };
+    *CONTROL.lock().unwrap_or_else(|e| e.into_inner()) = child.stdin.take();
     // The lines printed (not logged by the child) are added to the same file.
     let mut file = log.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let reader = child.stdout.take().map(|out| {
@@ -426,7 +458,8 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
 }
 
 mod window {
-    use super::{CHOICE, ENDED, HOVER, Ordering, lines, progress};
+    use super::{CHOICE, ENDED, HOVER, LOAD, Ordering, PAUSED, control, lines, preload_gate, progress};
+    use crate::preload_gate::Control;
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -450,6 +483,25 @@ mod window {
     /// Play now and Quit, at 96 dots an inch: left, top, right, bottom.
     const PLAY: [i32; 4] = [SIZE.0 - MARGIN - 160, 226, SIZE.0 - MARGIN, 262];
     const QUIT: [i32; 4] = [SIZE.0 - MARGIN - 160 - 12 - 96, 226, SIZE.0 - MARGIN - 160 - 12, 262];
+    /// With the controls (`DARNER_PRELOAD_CONTROLS=1`) the window is this much taller: a line
+    /// with the load and a row of buttons above Play now and Quit.
+    const CONTROLS_HEIGHT: i32 = 52;
+    /// The load presets in percent, left to right (the last is "no limit").
+    const PRESETS: [usize; 4] = [10, 50, 80, 100];
+    /// The pause button, at the right of the preset row.
+    const PAUSE: [i32; 4] = [SIZE.0 - MARGIN - 120, 246, SIZE.0 - MARGIN, 270];
+    /// Preset `i`'s button.
+    fn preset(i: usize) -> [i32; 4] {
+        let left = MARGIN + 64 * i as i32;
+        [left, 246, left + 56, 270]
+    }
+    /// What is added to the window's height and to the two buttons' place.
+    fn extra() -> i32 {
+        if preload_gate::enabled() { CONTROLS_HEIGHT } else { 0 }
+    }
+    fn lowered(at: [i32; 4]) -> [i32; 4] {
+        [at[0], at[1] + extra(), at[2], at[3] + extra()]
+    }
     const DT_LEFT: u32 = 0x0;
     const DT_CENTER: u32 = 0x1;
     const DT_VCENTER: u32 = 0x4;
@@ -488,15 +540,54 @@ mod window {
         RECT { left: scaled(at[0]), top: scaled(at[1]), right: scaled(at[2]), bottom: scaled(at[3]) }
     }
 
-    /// The button at a point of the client area (pixels): 1 play now, 2 quit, 0 neither.
+    /// The button at a point of the client area (pixels): 1 play now, 2 quit, 3 to 6 the load
+    /// presets, 7 pause or resume, 0 none.
     fn button_at(x: i32, y: i32) -> u8 {
         let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        if inside(rect(PLAY)) {
+        if inside(rect(lowered(PLAY))) {
             1
-        } else if inside(rect(QUIT)) {
+        } else if inside(rect(lowered(QUIT))) {
             2
+        } else if extra() > 0 {
+            if let Some(i) = (0..PRESETS.len()).find(|&i| inside(rect(preset(i)))) {
+                3 + i as u8
+            } else if inside(rect(PAUSE)) {
+                7
+            } else {
+                0
+            }
         } else {
             0
+        }
+    }
+
+    /// A button with a label: filled when `on`, framed otherwise.
+    ///
+    /// # Safety
+    /// `dc` is a device context to draw into.
+    unsafe fn small(dc: HDC, at: [i32; 4], label: &str, on: bool, hot: bool) {
+        unsafe {
+            let r = rect(at);
+            if on {
+                fill(dc, &r, if hot { GREEN_HOT } else { GREEN });
+            } else {
+                if hot {
+                    fill(dc, &r, TRACK);
+                }
+                let edge = CreateSolidBrush(EDGE);
+                FrameRect(dc, &r, edge);
+                DeleteObject(edge);
+            }
+            text(dc, label, at, 14, if on { 600 } else { 400 }, if on { INK } else { SOFT }, DT_CENTER | DT_VCENTER);
+        }
+    }
+
+    /// A load preset or the pause button was pressed.
+    fn pressed_control(button: u8) {
+        match button {
+            3..=6 => control(Control::Limit(PRESETS[button as usize - 3])),
+            _ if PAUSED.load(Ordering::Relaxed) => control(Control::Go),
+            _ => control(Control::Pause),
         }
     }
 
@@ -558,19 +649,37 @@ mod window {
             text(dc, super::tr(hint), [MARGIN, 192, right, 212], 13, 400, DIM, DT_LEFT);
             if !log.is_empty() {
                 let shown = super::tr_format("preload.log", &[&log]);
-                text(dc, &shown, [MARGIN, 276, right, 296], 11, 400, DIM, DT_LEFT | DT_PATH_ELLIPSIS);
+                text(dc, &shown, [MARGIN, 276 + extra(), right, 296 + extra()], 11, 400, DIM, DT_LEFT | DT_PATH_ELLIPSIS);
             }
-            let play = rect(PLAY);
+            if extra() > 0 {
+                let (load, paused) = (LOAD.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed));
+                let now = if paused {
+                    super::tr_format("preload.load_paused", &[&load])
+                } else if load >= 100 {
+                    super::tr("preload.load_max").to_string()
+                } else {
+                    super::tr_format("preload.load_now", &[&load])
+                };
+                text(dc, &now, [MARGIN, 218, right, 240], 13, 400, SOFT, DT_LEFT);
+                for (i, p) in PRESETS.iter().enumerate() {
+                    let label = if *p >= 100 { super::tr("preload.load_max_button").to_string() } else { format!("{p} %") };
+                    small(dc, preset(i), &label, load == *p, hover as usize == 3 + i);
+                }
+                let label = super::tr(if paused { "preload.resume_button" } else { "preload.pause" });
+                small(dc, PAUSE, label, paused, hover == 7);
+            }
+            let (play_at, quit_at) = (lowered(PLAY), lowered(QUIT));
+            let play = rect(play_at);
             fill(dc, &play, if hover == 1 { GREEN_HOT } else { GREEN });
-            text(dc, super::tr("preload.play_now"), PLAY, 15, 600, INK, DT_CENTER | DT_VCENTER);
-            let quit = rect(QUIT);
+            text(dc, super::tr("preload.play_now"), play_at, 15, 600, INK, DT_CENTER | DT_VCENTER);
+            let quit = rect(quit_at);
             if hover == 2 {
                 fill(dc, &quit, TRACK);
             }
             let edge = CreateSolidBrush(EDGE);
             FrameRect(dc, &quit, edge);
             DeleteObject(edge);
-            text(dc, super::tr("preload.quit"), QUIT, 15, 400, SOFT, DT_CENTER | DT_VCENTER);
+            text(dc, super::tr("preload.quit"), quit_at, 15, 400, SOFT, DT_CENTER | DT_VCENTER);
         }
     }
 
@@ -615,7 +724,11 @@ mod window {
                 WM_LBUTTONUP => {
                     let (x, y) = point();
                     let pressed = button_at(x, y);
-                    if pressed != 0 {
+                    if pressed >= 3 {
+                        // A load preset or pause: the window stays.
+                        pressed_control(pressed);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    } else if pressed != 0 {
                         CHOICE.store(pressed, Ordering::Relaxed);
                         DestroyWindow(hwnd);
                     }
@@ -662,7 +775,7 @@ mod window {
             };
             RegisterClassExW(&wc);
             let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-            let mut r = RECT { left: 0, top: 0, right: scaled(SIZE.0), bottom: scaled(SIZE.1) };
+            let mut r = RECT { left: 0, top: 0, right: scaled(SIZE.0), bottom: scaled(SIZE.1 + extra()) };
             AdjustWindowRect(&mut r, style, 0);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);

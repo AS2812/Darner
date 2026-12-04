@@ -9,6 +9,7 @@ mod inspect;
 mod nvprofile;
 #[cfg(windows)]
 mod play;
+mod preload_gate;
 #[cfg(windows)]
 mod preload_resume;
 #[cfg(windows)]
@@ -811,6 +812,8 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (DARNER_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
+            // DARNER_PRELOAD_CONTROLS=1: the window's limit and pause arrive on stdin.
+            preload_gate::start();
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);

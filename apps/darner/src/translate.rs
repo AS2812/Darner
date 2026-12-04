@@ -526,13 +526,22 @@ mod scan_tests {
 fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
     match threads.min(jobs.len()) {
         0 => (),
-        1 => jobs.iter().for_each(work),
+        1 => jobs.iter().for_each(|job| {
+            crate::preload_gate::wait_turn(0, 1);
+            work(job)
+        }),
         n => {
-            let next = AtomicUsize::new(0);
+            let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
             std::thread::scope(|s| {
                 for _ in 0..n {
                     s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let slot = slots.fetch_add(1, Ordering::Relaxed);
+                        // Parked here while paused or over the preload's limit (off unless
+                        // DARNER_PRELOAD_CONTROLS=1), before a shader is taken.
+                        while let Some(job) = {
+                            crate::preload_gate::wait_turn(slot, n);
+                            jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                        } {
                             work(job);
                         }
                     });
