@@ -1120,9 +1120,12 @@ mod tests {
     }
 
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    /// Under Wine, ntdll has the export the check looks for.
     #[test]
     fn windows_is_not_wine() {
-        assert!(!super::on_wine());
+        let ntdll = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\ntdll.dll");
+        let wine = std::fs::read(ntdll).is_ok_and(|bytes| bytes.windows(16).any(|name| name == b"wine_get_version"));
+        assert_eq!(super::on_wine(), wine);
     }
 
     /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
@@ -1181,7 +1184,9 @@ mod tests {
         // no version resource do not.
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let own = std::fs::read(system.join("d3d12.dll")).unwrap();
-        assert_eq!(super::windows_d3d12_version(&own).map(|v| v[0]), Some(10));
+        // Under Wine, System32's d3d12.dll is vkd3d-proton's, not Windows' own.
+        let windows_own = if super::on_wine() { None } else { Some(10) };
+        assert_eq!(super::windows_d3d12_version(&own).map(|v| v[0]), windows_own);
         let fixed = |v: [u32; 4]| -> Vec<u8> {
             let mut b = vec![0u8; 40];
             for w in [0xFEEF_04BD_u32, 0x0001_0000, (v[0] << 16) | v[1], (v[2] << 16) | v[3]] {

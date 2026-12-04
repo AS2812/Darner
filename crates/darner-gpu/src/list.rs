@@ -5497,7 +5497,10 @@ mod twin_family_tests {
         let across = copy(&texture(&device, 256, LEVELS as u16, TWIN_FORMAT));
         let within = copy(&texture(&device, 256, LEVELS as u16, SOURCE_FORMAT));
         eprintln!("BC3 -> BC7: {across:?}; BC3 -> BC3: {within:?}");
-        assert_eq!(across.map_err(|e| e.code().0 as u32), Err(0x8007_0057), "D3D12 refuses a copy between format families");
+        // vkd3d-proton does not refuse the copy, so only Windows' runtime is checked.
+        if !crate::resource::on_wine() {
+            assert_eq!(across.map_err(|e| e.code().0 as u32), Err(0x8007_0057), "D3D12 refuses a copy between format families");
+        }
         assert!(within.is_ok(), "a copy within one family closes");
     }
 
