@@ -2403,6 +2403,14 @@ fn resumed(mark: &Path) -> Option<crate::preload_resume::Resume> {
     if crate::preload_resume::on() { resumed_from_record(mark) } else { None }
 }
 
+/// Whether the start says "not fully preloaded": always, except with `DARNER_PRELOAD_RESUME` on and a
+/// record that saw the end (`preload_needed` then writes the mark and says the preload had finished).
+/// Reads the record only; nothing is written here.
+fn says_not_preloaded(mark: &Path, resume_on: bool) -> bool {
+    !(resume_on
+        && crate::preload_resume::read(mark).is_some_and(|p| p.decide() == crate::preload_resume::Resume::Finished))
+}
+
 /// [`resumed`], whatever the switch says.
 fn resumed_from_record(mark: &Path) -> Option<crate::preload_resume::Resume> {
     let decision = crate::preload_resume::read(mark)?.decide();
@@ -2634,7 +2642,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let first_start = s.get("DARNER_FIRST_START_PRELOAD").is_none_or(|v| v != "0") && !relaunched();
     let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
     let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
-    if warmup_mark.is_some() {
+    if let Some(mark) = &warmup_mark
+        && says_not_preloaded(mark, crate::preload_resume::on())
+    {
         println!("{}", tr("play.preload.incomplete"));
         println!("{}", tr("play.preload.skip_hint"));
     }
@@ -3107,6 +3117,23 @@ mod tests {
         assert_eq!(resumed_from_record(&mark), Some(Resume::Finished));
         assert!(mark.is_file());
         assert!(!path_for(&mark).exists());
+    }
+
+    #[test]
+    fn the_not_preloaded_warning_is_not_said_for_a_finished_record() {
+        use crate::preload_resume::{Partial, write};
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("warmed").join("0123456789abcdef");
+        assert!(says_not_preloaded(&mark, true), "no record");
+        assert!(says_not_preloaded(&mark, false));
+
+        write(&mark, &Partial { step: 2, done: 100, total: 400, finished: false }).unwrap();
+        assert!(says_not_preloaded(&mark, true), "unfinished record");
+
+        write(&mark, &Partial { step: 3, done: 5, total: 5, finished: true }).unwrap();
+        assert!(!says_not_preloaded(&mark, true), "finished record");
+        assert!(says_not_preloaded(&mark, false), "switch off: as on main");
+        assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
     }
 
     /// The default bindings are written where there is no file, and a file that is there is
