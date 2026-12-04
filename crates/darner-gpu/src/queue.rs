@@ -1662,6 +1662,8 @@ fn show_planes(
     }
     crate::host::set_plane_color_space(what.color_space);
     let composition = crate::host::PresentComposition { placement: what.placement, ..Default::default() };
+    // Diagnostics: `DARNER_DIAG_SUBMIT_DELAY_US` spins here, once per shown frame.
+    crate::copystat::submit_delay();
     let shown = host.present_placed(texture, state, overlay, composition, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);

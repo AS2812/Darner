@@ -1662,6 +1662,7 @@ For logs and tests:
 | `DARNER_CONSOLE_DXC` | a file path | not set | Path of a shader compiler for a developer comparison test. Not used by the game. |
 | `DARNER_COPY_MARKS` | 1 = on | off (not set) | Experimental, for GPU traces (Nsight Graphics, PIX): each copy the program records itself is wrapped in a named event saying where it comes from, so a trace can sum the copies' graphics card time by source. |
 | `DARNER_COPY_MODE` | plain, none | guarded (not set) | How the program's copies of game memory run: guarded (normal), plain, or not at all. For timing only; none breaks the picture. Only in diagnostics builds, not in the release darner.exe. |
+| `DARNER_DIAG_SUBMIT_DELAY_US` | microseconds | 0 (off) | Busy-waits this long once per shown frame on the submit thread, just before the frame's copy to the back buffer and present, to test whether CPU time there moves the frame rate. Read once; logs `diag: submit delay N us per frame`. Only in diagnostics builds. |
 | `DARNER_D3D12_WARP` | 1 = on | off (not set) | Runs the game on Windows' software renderer instead of the graphics card, so a shader's bad memory access becomes a crash report instead of a GPU fault. Only in diagnostics builds, not in the release darner.exe. |
 | `DARNER_DESERIALIZE_DUMP` | a folder path | not set | Writes the descriptions of console shaders the game loads to files in that folder, for development. |
 | `DARNER_DIFF_ONLY` | a test case name | not set | Runs only the named case of a developer shader comparison test. |

@@ -6747,7 +6747,10 @@ impl State {
             }
             let list_epoch = list.epoch();
             #[cfg(feature = "diagnostics")]
-            let fill_started = std::time::Instant::now();
+            let fill_started = {
+                crate::copystat::fill_begin();
+                std::time::Instant::now()
+            };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6770,14 +6773,16 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some((mut listed, buf_copy)) = host.make_listed_batched(
-                        recording,
-                        list_epoch,
-                        TESTED_DEPTH.get().0,
-                        words,
-                        index,
-                        &mut copy_batch,
-                    )
+                    && let Some((mut listed, buf_copy)) = crate::copystat::listed(|| {
+                        host.make_listed_batched(
+                            recording,
+                            list_epoch,
+                            TESTED_DEPTH.get().0,
+                            words,
+                            index,
+                            &mut copy_batch,
+                        )
+                    })
                 {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::ListedHits, 1);
@@ -6907,7 +6912,9 @@ impl State {
             copy_batch.flush();
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::add(crate::copystat::C::FillNs, fill_started.elapsed().as_nanos() as u64);
+                let fill_ns = fill_started.elapsed().as_nanos() as u64;
+                crate::copystat::add(crate::copystat::C::FillNs, fill_ns);
+                crate::copystat::fill_end(fill_ns);
                 crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));
             }
             if shared_tables() && !constants {
