@@ -337,6 +337,8 @@ fn on() -> bool {
     })
 }
 
+static LAST_WALK: AtomicU64 = AtomicU64::new(0);
+
 /// Whether the walk is due: at most every `DARNER_PROCESS_MEMORY_S`
 /// seconds (60 by default; the frame-rate line asks every 5).
 ///
@@ -347,19 +349,18 @@ fn on() -> bool {
 /// `VirtualProtect` and `VirtualAlloc` calls, made in every submission,
 /// wait behind it (a timeline of the diagnostics build showed a frame's
 /// present waiting in `VirtualQuery`).
-fn walk_due() -> bool {
+fn walk_due() -> Option<(u64, u64)> {
     static EVERY_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static LAST: AtomicU64 = AtomicU64::new(0);
     let every = *EVERY_MS.get_or_init(|| {
         std::env::var("DARNER_PROCESS_MEMORY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 1000
     });
     let now = crate::host::now_ms().max(1);
-    let last = LAST.load(Relaxed);
+    let last = LAST_WALK.load(Relaxed);
     if last != 0 && now.saturating_sub(last) < every {
-        return false;
+        return None;
     }
-    LAST.store(now, Relaxed);
-    true
+    LAST_WALK.compare_exchange(last, now, Relaxed, Relaxed).ok()?;
+    Some((last, now))
 }
 
 /// Starts the line on a thread of its own; called with the frame-rate
@@ -367,7 +368,11 @@ fn walk_due() -> bool {
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || !walk_due() || WALKING.swap(true, Relaxed) {
+    if !on() {
+        return;
+    }
+    let Some((previous, claimed)) = walk_due() else { return };
+    if WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("darner-process-memory".into()).spawn(|| {
@@ -375,6 +380,8 @@ pub(crate) fn line() {
         WALKING.store(false, Relaxed);
     });
     if started.is_err() {
+        // The failed spawn did not take a sample. Keep a newer claim, if any.
+        let _ = LAST_WALK.compare_exchange(claimed, previous, Relaxed, Relaxed);
         WALKING.store(false, Relaxed);
     }
 }
