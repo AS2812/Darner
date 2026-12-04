@@ -1990,6 +1990,49 @@ mod tests {
         ..RGBA8_TEXTURE
     };
 
+    /// A description that asks for the whole chain (`mips: 0`, the D3D12
+    /// default) gets `floor(log2(largest side)) + 1` mips, and a 3D texture's
+    /// depth is a side too. Every allocation described that way takes its
+    /// offsets and its size from this count.
+    #[test]
+    fn zero_mips_means_the_full_chain() {
+        let linear = TextureDesc {
+            swizzle: Swizzle::LINEAR,
+            ..RGBA8_TEXTURE
+        };
+        let flat = Texture::new(&TextureDesc {
+            width: 64,
+            height: 16,
+            mips: 0,
+            ..linear
+        })
+        .unwrap();
+        // 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1.
+        assert_eq!(flat.planes[0].layout.mips.len(), 7);
+        let tall = Texture::new(&TextureDesc {
+            width: 16,
+            height: 64,
+            mips: 0,
+            ..linear
+        })
+        .unwrap();
+        assert_eq!(tall.planes[0].layout.mips.len(), 7, "the height is a side too");
+        let volume = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex3d,
+            width: 16,
+            height: 16,
+            depth_or_array: 64,
+            mips: 0,
+            ..linear
+        })
+        .unwrap();
+        // One more than the 16x16 face alone would give (5): the depth counts.
+        assert_eq!(volume.planes[0].layout.mips.len(), 7);
+        // A description that names the count keeps it.
+        let single = Texture::new(&linear).unwrap();
+        assert_eq!(single.planes[0].layout.mips.len(), 1);
+    }
+
     #[test]
     fn bc_1d_formats_are_rejected() {
         for format in (70..=84).chain(94..=99) {
