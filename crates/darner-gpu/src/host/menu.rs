@@ -28,7 +28,8 @@
 //! itself), copied onto the swap chain's buffer in the middle of the picture.
 //! The mouse works it too: the row under it is picked, and a left click changes or runs a
 //! target only when released over the same target where it began. A right click goes back;
-//! the wheel moves through the rows. An arrow key held down repeats.
+//! the wheel scrolls the list as a desktop list scrolls (the list stays put under the mouse;
+//! it moves only for the wheel or for a step past its edge). An arrow key held down repeats.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -54,6 +55,45 @@ const COLUMNS: u32 = 60;
 /// The rows of the list shown at once: a longer list scrolls, the row picked in its middle.
 /// The tabs (the PAGE row) and the actions' buttons are drawn apart from them.
 const ROWS: usize = 9;
+
+/// The lists the box shows, each scrolled on its own ([`Menu::tops`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum List {
+    /// The settings of the page shown (between the tabs and the buttons).
+    Main = 0,
+    /// The saves IMPORT lists.
+    Pick = 1,
+    /// KEY BINDINGS.
+    Binds = 2,
+    /// AUTO-DETECT's changes.
+    Auto = 3,
+}
+
+/// The first line shown of a list of `total` lines, `shown` at once, with line `at` picked
+/// and line `top` shown first before: the list stays where it was, and moves only as far as
+/// it must to show the line picked (a step past the bottom edge moves it one line, a jump
+/// round the end moves it to that end), never past its end.
+fn first_shown(top: usize, at: usize, total: usize, shown: usize) -> usize {
+    top.clamp((at + 1).saturating_sub(shown), at).min(total.saturating_sub(shown))
+}
+
+/// The lines one wheel click scrolls, as Windows' mouse setting has it (3 by default;
+/// "one screen at a time" scrolls the `shown` lines), at least one.
+fn wheel_lines(shown: usize) -> usize {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SystemParametersInfoW};
+        const WHEEL_PAGESCROLL: u32 = u32::MAX;
+        let mut lines: u32 = 3;
+        // SAFETY: SPI_GETWHEELSCROLLLINES writes one UINT to the pointer given.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+        if ok != 0 {
+            return if lines == WHEEL_PAGESCROLL { shown.max(1) } else { (lines as usize).max(1) };
+        }
+    }
+    let _ = shown;
+    3
+}
 /// The lines of the box as text (`View::lines`): a title, a help line, a blank, the rows
 /// shown, a blank, what the line picked does (`ABOUT`, else blank), a note and the
 /// repository's link.
@@ -1925,7 +1965,7 @@ struct Hits {
     /// A row of the view (its index in [`View::rows`]), its rectangle, and the stretch of
     /// it (left and right) that steps a setting back.
     rows: Vec<(usize, [u32; 4], Option<(u32, u32)>)>,
-    /// A tab or Q/E box: the page it turns to, and the control's rectangle.
+    /// The Q and E boxes, then the tabs: the page each turns to, and its rectangle.
     tabs: Vec<(usize, [u32; 4])>,
 }
 
@@ -2002,6 +2042,9 @@ struct View {
     /// The settings' tabs: the page shown, by its place among [`TABS`], and whether the
     /// tabs themselves are picked (the PAGE row). None in the lists of saves and keys.
     tabs: Option<(usize, bool)>,
+    /// The tab (or the Q or E box) under the mouse, by its place in [`Hits::tabs`]: drawn
+    /// lit, as a desktop tab is on hover.
+    hover_tab: Option<usize>,
     /// The list's first row shown and how many rows it has (a scroll bar when they do not
     /// all fit).
     scroll: (usize, usize),
@@ -2231,8 +2274,9 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
     if let Some((tab, focused)) = view.tabs {
         let n = TABS.len();
         let small = font(13.0, true);
-        for (x0, key, to) in [(30.0, "Q", (tab + n - 1) % n), (w - 60.0, "E", (tab + 1) % n)] {
-            c.round_rect((p(x0), p(tab_top + 6.0), p(x0 + 30.0), p(tab_bottom - 6.0)), p(5.0), theme::LABEL, theme::LABEL, 0.9, None);
+        for (box_at, (x0, key, to)) in [(30.0, "Q", (tab + n - 1) % n), (w - 60.0, "E", (tab + 1) % n)].into_iter().enumerate() {
+            let fill = if view.hover_tab == Some(box_at) { theme::TEXT } else { theme::LABEL };
+            c.round_rect((p(x0), p(tab_top + 6.0), p(x0 + 30.0), p(tab_bottom - 6.0)), p(5.0), fill, fill, 0.9, None);
             let kw = c.text_size(key, small).0;
             c.text_mid(px(x0 + 15.0) - kw / 2, tab_mid, key, small, theme::BG, false);
             hits.tabs.push((to, rect(x0, tab_top, x0 + 30.0, tab_bottom)));
@@ -2251,7 +2295,12 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
                 }
                 c.text_mid(centre, tab_mid, name, face, theme::BG, false);
             } else {
-                c.text_mid(centre, tab_mid, name, face, theme::LABEL, false);
+                // Under the mouse: a soft pill inside the dividers, and the name lit.
+                let lit = view.hover_tab == Some(2 + i);
+                if lit {
+                    c.round_rect((p(x0 + 8.0), p(tab_top + 5.0), p(x1 - 8.0), p(tab_bottom - 5.0)), p(6.0), theme::MUTED, theme::MUTED, 0.3, None);
+                }
+                c.text_mid(centre, tab_mid, name, face, if lit { theme::TEXT } else { theme::LABEL }, false);
                 if i + 1 < n && i + 1 != tab {
                     c.shade((p(x1) - hair / 2.0, p(tab_top + 9.0), p(x1) + hair / 2.0, p(tab_bottom - 9.0)), theme::MUTED, theme::MUTED, 0.6, 0.6);
                 }
@@ -2582,6 +2631,15 @@ pub(super) struct Menu {
     backbuffer: (u32, u32),
     /// Last mapped swap-chain cursor position, so stationary cursor doesn't fight Up/Down.
     last_cursor: Option<(u32, u32)>,
+    /// The first line each list ([`List`]) shows, and (`.1`) the page the settings' one is
+    /// for: another page starts at its top. A list stays where it was left: hovering a row,
+    /// the tabs or a button, or stepping within the box, does not move it; a step past its
+    /// edge moves it by that line only, and the wheel moves it ([`Menu::scroll`]). (Each
+    /// list used to be centred on the line picked, so a row picked by the mouse slid away
+    /// under it.) `Cell`s, as drawing reads them: kept in step there ([`Menu::first_shown`]).
+    tops: ([std::cell::Cell<usize>; 4], std::cell::Cell<usize>),
+    /// The tab (or Q or E box) under the mouse, by its place in [`Hits::tabs`] ([`View::hover_tab`]).
+    hover_tab: Option<usize>,
     /// The preset shown on the PRESETS row but not applied yet: left and right only pick one,
     /// Enter applies it (a stray press must not change resolution and ray tracing).
     preset_pick: Option<String>,
@@ -2650,7 +2708,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() }
+        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() }
     }
 
     fn open() -> bool {
@@ -2685,24 +2743,97 @@ impl Menu {
 
     /// The settings of the page shown (the list under the tabs), the first of them in the
     /// scroll window, and the rows shown: the PAGE row (the tabs), the settings in the window
-    /// and the actions (the buttons). The window holds the row picked in its middle; with
-    /// the tabs picked it is at the top, with a button picked at the bottom.
+    /// and the actions (the buttons). The window stays where it was ([`first_shown`]): it
+    /// moves only to show a setting picked, and not for the tabs or a button picked.
     fn main_window(&self) -> (Vec<usize>, usize, Vec<usize>) {
         let rows = self.rows();
         let page = ITEMS.iter().position(|i| i.var == PAGE);
         let list: Vec<usize> = rows.iter().copied().filter(|&r| r < ITEMS.len() && Some(r) != page).collect();
-        let first = match list.iter().position(|&r| r == self.at) {
-            Some(at) => at.saturating_sub(ROWS / 2),
-            None if self.at >= ITEMS.len() => list.len(),
-            None => 0,
+        let tab = self.tab();
+        if self.tops.1.replace(tab) != tab {
+            self.tops.0[List::Main as usize].set(0);
         }
-        .min(list.len().saturating_sub(ROWS));
+        let first = match list.iter().position(|&r| r == self.at) {
+            Some(at) => self.first_shown(List::Main, at, list.len(), ROWS),
+            None => self.first_shown(List::Main, usize::MAX, list.len(), ROWS),
+        };
         let shown = page
             .into_iter()
             .chain(list[first..(first + ROWS).min(list.len())].iter().copied())
             .chain(rows.iter().copied().filter(|&r| r >= ITEMS.len()))
             .collect();
         (list, first, shown)
+    }
+
+    /// The first line `list` shows, with the line at `at` of its `total` picked (`usize::MAX`:
+    /// none of its lines) and `shown` lines on screen: where it was left ([`first_shown`]),
+    /// kept for the next frame.
+    fn first_shown(&self, list: List, at: usize, total: usize, shown: usize) -> usize {
+        let top = &self.tops.0[list as usize];
+        let first = if at == usize::MAX { top.get().min(total.saturating_sub(shown)) } else { first_shown(top.get(), at, total, shown) };
+        top.set(first);
+        first
+    }
+
+    /// The list open, the lines it shows at once and how many it has.
+    fn list(&self) -> (List, usize, usize) {
+        if self.picking {
+            (List::Pick, ROWS - usize::from(self.imports.is_empty()), self.imports.len() + 1)
+        } else if self.binds.is_some() {
+            (List::Binds, ROWS, binds::ROWS.len() + 1)
+        } else if let Some(done) = &self.auto.done {
+            (List::Auto, ROWS, done.len())
+        } else {
+            (List::Main, ROWS, self.main_window().0.len())
+        }
+    }
+
+    /// The open list's line picked, counted among its lines; none with the tabs or a button
+    /// picked.
+    fn picked_line(&self) -> Option<usize> {
+        match self.list().0 {
+            List::Pick => Some(self.import_at),
+            List::Binds => self.binds.as_ref().map(|b| b.at),
+            List::Auto => self.auto.done.as_ref().map(|d| d.at),
+            List::Main => self.main_window().0.iter().position(|&r| r == self.at),
+        }
+    }
+
+    /// Picks the open list's line `line` (as [`Menu::picked_line`] counts them).
+    fn pick_line(&mut self, line: usize) {
+        match self.list().0 {
+            List::Pick => self.import_at = line,
+            List::Binds => {
+                if let Some(b) = self.binds.as_mut() {
+                    b.at = line;
+                }
+            }
+            List::Auto => {
+                if let Some(d) = self.auto.done.as_mut() {
+                    d.at = line;
+                }
+            }
+            List::Main => {
+                if let Some(&row) = self.main_window().0.get(line) {
+                    self.at = row;
+                }
+            }
+        }
+    }
+
+    /// Picks `row` of the open list (as [`Menu::visible_layout`] gives them); true when the
+    /// line picked changed.
+    fn pick_row(&mut self, row: usize) -> bool {
+        let picked = if self.picking {
+            &mut self.import_at
+        } else if let Some(b) = self.binds.as_mut() {
+            &mut b.at
+        } else if let Some(done) = self.auto.done.as_mut() {
+            &mut done.at
+        } else {
+            &mut self.at
+        };
+        std::mem::replace(picked, row) != row
     }
 
     /// Visible main-menu rows: the tabs, the settings in the current scroll window, the buttons.
@@ -2741,21 +2872,21 @@ impl Menu {
         let first_slot = usize::from(self.imports.is_empty());
         let rows = ROWS - first_slot;
         let total = self.imports.len() + 1;
-        let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
+        let first = self.first_shown(List::Pick, self.import_at, total, rows);
         (first_slot, (first..(first + rows).min(total)).collect())
     }
 
     /// Visible rows of AUTO-DETECT's list of changes in the current scroll window.
-    fn auto_visible_rows(ask: &AutoDone) -> Vec<usize> {
+    fn auto_visible_rows(&self, ask: &AutoDone) -> Vec<usize> {
         let total = ask.len();
-        let first = ask.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let first = self.first_shown(List::Auto, ask.at, total, ROWS);
         (first..(first + ROWS).min(total)).collect()
     }
 
     /// Visible key-binding rows in the current scroll window.
-    fn bind_visible_rows(b: &binds::Binds) -> Vec<usize> {
+    fn bind_visible_rows(&self, b: &binds::Binds) -> Vec<usize> {
         let total = binds::ROWS.len() + 1;
-        let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let first = self.first_shown(List::Binds, b.at, total, ROWS);
         (first..(first + ROWS).min(total)).collect()
     }
 
@@ -2765,9 +2896,9 @@ impl Menu {
         if self.picking {
             self.pick_visible_layout()
         } else if let Some(b) = &self.binds {
-            (0, Self::bind_visible_rows(b))
+            (0, self.bind_visible_rows(b))
         } else if let Some(ask) = &self.auto.done {
-            (0, Self::auto_visible_rows(ask))
+            (0, self.auto_visible_rows(ask))
         } else {
             (0, self.main_visible_rows())
         }
@@ -2870,12 +3001,12 @@ impl Menu {
             "menu.notice.changes_apply_next_start".to_owned()
         };
         let tabs = Some((self.tab(), ITEMS.get(self.at).is_some_and(|i| i.var == PAGE)));
-        View { title: TITLE, hint, help, lead: None, rows, picked, about, about_colour, note, tabs, scroll: (first, list.len()) }
+        View { title: TITLE, hint, help, lead: None, rows, picked, about, about_colour, note, tabs, hover_tab: self.hover_tab, scroll: (first, list.len()) }
     }
 
     /// The list AUTO-DETECT: RUN AGAIN shows after it saved ([`AutoDone`]).
     fn auto_view(&self, done: &AutoDone) -> View {
-        let visible = Self::auto_visible_rows(done);
+        let visible = self.auto_visible_rows(done);
         let picked = visible.iter().position(|row| *row == done.at);
         let rows = visible
             .iter()
@@ -2887,7 +3018,7 @@ impl Menu {
         let note = if self.note.is_empty() { self.auto.status.clone() } else { self.note.clone() };
         let (hint, help) = if crate::settings_pad_mode() != crate::SettingsPadMode::Off { (AUTO_HINT_PAD, AUTO_HELP_PAD) } else { (BINDS_HINT, AUTO_HELP) };
         let scroll = (visible.first().copied().unwrap_or(0), done.len());
-        View { title: AUTO_TITLE, hint, help, lead: None, rows, picked, about: ABOUT_AUTO_DONE, about_colour: theme::CYAN, note, tabs: None, scroll }
+        View { title: AUTO_TITLE, hint, help, lead: None, rows, picked, about: ABOUT_AUTO_DONE, about_colour: theme::CYAN, note, tabs: None, hover_tab: None, scroll }
     }
 
     /// What the row picked does, in the three lines under the list, and the colour it is
@@ -2952,7 +3083,7 @@ impl Menu {
 
     /// The list KEY BINDINGS opens.
     fn bind_view(&self, b: &binds::Binds) -> View {
-        let visible = Self::bind_visible_rows(b);
+        let visible = self.bind_visible_rows(b);
         let picked = visible.iter().position(|row| *row == b.at);
         let rows = visible
             .iter()
@@ -2966,7 +3097,7 @@ impl Menu {
             .collect();
         let note = if self.note.is_empty() { "menu.notice.changes_apply_next_start".to_owned() } else { self.note.clone() };
         let scroll = (visible.first().copied().unwrap_or(0), binds::ROWS.len() + 1);
-        View { title: BINDS_TITLE, hint: BINDS_HINT, help: BINDS_HELP, lead: None, rows, picked, about: ABOUT_BINDS, about_colour: theme::CYAN, note, tabs: None, scroll }
+        View { title: BINDS_TITLE, hint: BINDS_HINT, help: BINDS_HELP, lead: None, rows, picked, about: ABOUT_BINDS, about_colour: theme::CYAN, note, tabs: None, hover_tab: None, scroll }
     }
 
     /// While a binding waits for its key: the key or button pressed is written.
@@ -3019,6 +3150,7 @@ impl Menu {
             about_colour: theme::CYAN,
             note,
             tabs: None,
+            hover_tab: None,
             scroll,
         }
     }
@@ -3575,6 +3707,7 @@ impl Menu {
         self.picking = false;
         self.binds = None;
         self.last_cursor = None;
+        self.hover_tab = None;
         self.preset_pick = None;
         // UNDO lasts until F1 closes.
         self.auto.done = None;
@@ -3645,37 +3778,43 @@ impl Menu {
         hit_test_menu_box(pos, self.backbuffer, &layout, hits, &visible)
     }
 
+    /// The tab (or Q or E box) at swap-chain coordinates `pos`, by its place in
+    /// [`Hits::tabs`], as the last picture drew them ([`Menu::hit_test`] keeps it current).
+    fn tab_at(&self, pos: (u32, u32)) -> Option<usize> {
+        let (box_x, box_y, ..) = self.layout().placed(self.backbuffer);
+        let at = (pos.0.checked_sub(box_x)?, pos.1.checked_sub(box_y)?);
+        let drawn = self.hits.borrow();
+        let (_, _, hits) = drawn.as_ref()?;
+        hits.tabs.iter().position(|(_, r)| inside(*r, at))
+    }
+
+    /// Lights the tab `tab` (by its place in [`Hits::tabs`]) as under the mouse.
+    fn light_tab(&mut self, tab: Option<usize>) {
+        if self.hover_tab != tab {
+            self.hover_tab = tab;
+            self.changed = true;
+        }
+    }
+
     /// Updates hover selection only when the cursor actually moved (`!= last_cursor`).
     fn handle_hover(&mut self, cursor: Option<(u32, u32)>) {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+            self.light_tab(None);
             return;
         }
         let Some(pos) = cursor else {
             self.last_cursor = None;
+            self.light_tab(None);
             return;
         };
         let hit = self.hit_test(pos);
+        let tab = if hit.is_some_and(|h| h.tab.is_some()) { self.tab_at(pos) } else { None };
+        self.light_tab(tab);
         if self.last_cursor != Some(pos) {
             self.last_cursor = Some(pos);
             if let Some(hit) = hit {
-                let row_changed = if self.picking {
-                    let changed = self.import_at != hit.row;
-                    self.import_at = hit.row;
-                    changed
-                } else if let Some(b) = self.binds.as_mut() {
-                    let changed = b.at != hit.row;
-                    b.at = hit.row;
-                    changed
-                } else if let Some(done) = self.auto.done.as_mut() {
-                    let changed = done.at != hit.row;
-                    done.at = hit.row;
-                    changed
-                } else {
-                    let changed = self.at != hit.row;
-                    self.at = hit.row;
-                    changed
-                };
-                if row_changed {
+                // The row is on screen already: picking it leaves the list where it is.
+                if self.pick_row(hit.row) {
                     if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
                         self.note.clear();
                     }
@@ -3829,28 +3968,42 @@ impl Menu {
         }
     }
 
-    /// Steps selection by `notches` wheel clicks (positive = up, negative = down).
-    fn scroll(&mut self, notches: i32) {
+    /// Scrolls the open list by `notches` wheel clicks (positive = up, negative = down), as
+    /// lists scroll on the desktop: the lines move by Windows' wheel setting
+    /// ([`wheel_lines`]) and stop at the ends, without going round. The line picked is the
+    /// one now under the mouse (`cursor`), else the one picked if it is still shown (the
+    /// tabs and the buttons stay picked), else the nearest one shown. A list that fits in
+    /// the box does not move.
+    fn scroll(&mut self, notches: i32, cursor: Option<(u32, u32)>) {
         if notches == 0 || self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
             return;
         }
-        let dir = if notches > 0 { -1 } else { 1 };
-        let count = notches.unsigned_abs().min(64);
-        for _ in 0..count {
-            if self.picking {
-                let n = self.imports.len() + 1;
-                self.import_at = (self.import_at as isize + dir).rem_euclid(n as isize) as usize;
-            } else if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
-                b.at = (b.at as isize + dir).rem_euclid(n as isize) as usize;
-            } else if let Some(done) = self.auto.done.as_mut() {
-                done.step(dir);
-            } else {
-                self.at = self.step(dir);
-            }
+        let _ = self.visible_layout();
+        let (list, shown, total) = self.list();
+        let top = self.tops.0[list as usize].get();
+        let step = wheel_lines(shown).saturating_mul(notches.unsigned_abs() as usize);
+        let last = total.saturating_sub(shown);
+        let moved = if notches > 0 { top.saturating_sub(step) } else { top.saturating_add(step).min(last) };
+        if moved == top {
+            return;
         }
-        if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
-            self.note.clear();
+        self.tops.0[list as usize].set(moved);
+        let mut changed = false;
+        if let Some(at) = self.picked_line() {
+            let kept = at.clamp(moved, (moved + shown).min(total).saturating_sub(1).max(moved));
+            changed = kept != at;
+            self.pick_line(kept);
+        }
+        if let Some(hit) = cursor.and_then(|pos| self.hit_test(pos)) {
+            changed |= self.pick_row(hit.row);
+        }
+        if changed {
+            if self.preset_pick.take().is_some() {
+                self.note.clear();
+            }
+            if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
+                self.note.clear();
+            }
         }
         self.changed = true;
     }
@@ -4067,7 +4220,7 @@ impl Menu {
         if Self::open() {
             let notches = crate::take_settings_menu_wheel_notches();
             if notches != 0 {
-                self.scroll(notches);
+                self.scroll(notches, self.cursor());
             }
         }
         if toggles != 0 {
@@ -4756,7 +4909,7 @@ mod tests {
         Menu {
             launched: started.clone(), started, values, at: 0, note: String::new(), changed: true, painted: None,
             buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false,
-            binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
+            binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
         }
     }
 
@@ -4856,7 +5009,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "DARNER_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         assert_eq!(setting_value(&ITEMS[row], "").1, "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -4912,7 +5065,7 @@ mod tests {
         assert_eq!(setting_value(&ITEMS[row], "").1, "OFF");
         assert!(live(&ITEMS[row]));
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         turn_to(&mut menu, "picture");
         assert!(menu.rows().contains(&row));
         for (value, expected) in [("0.05", 0.05), ("0.1", 0.1), ("0.15", 0.15), ("0.2", 0.2), ("0.25", 0.25), ("0.3", 0.3), ("0.35", 0.35), ("0.4", 0.4), ("0.45", 0.45), ("0.5", 0.5), ("0.55", 0.55), ("0.6", 0.6), ("0.65", 0.65), ("0.7", 0.7), ("0.75", 0.75), ("0.8", 0.8), ("0.85", 0.85), ("0.9", 0.9), ("0.95", 0.95), ("1", 1.0), ("1.1", 1.1), ("1.2", 1.2), ("1.3", 1.3), ("1.4", 1.4), ("1.5", 1.5), ("1.6", 1.6), ("1.7", 1.7), ("1.8", 1.8), ("1.9", 1.9), ("2", 2.0), ("0", 0.0)] {
@@ -5041,7 +5194,7 @@ mod tests {
             std::env::remove_var("DARNER_MENU_FILE");
             std::env::set_var("DARNER_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "DARNER_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -5089,7 +5242,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -5197,7 +5350,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -5343,7 +5496,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(|line| menu_text(line).to_owned()).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {}", tr(l))));
@@ -5553,7 +5706,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         // (Not PRESETS, the row at 0: that one stops at its ends.)
         let row = ITEMS.iter().position(|i| i.var == "DARNER_PANEL_SEE").expect("in the menu");
@@ -5568,7 +5721,7 @@ mod tests {
 
     #[test]
     fn a_value_set_by_hand_stays_in_the_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         let ambient = ITEMS.iter().position(|i| i.var == "DARNER_AMBIENT").expect("in the menu");
         let listed = ITEMS[ambient].values;
         for own in ["1.5", "constant:0.25"] {
@@ -5614,7 +5767,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "my save ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -5681,7 +5834,7 @@ mod tests {
             picking: false,
             binds: None,
             backbuffer: (1920, 1080),
-            last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
+            last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
         }
     }
 
@@ -5821,13 +5974,14 @@ mod tests {
             );
         }
 
-        // On a page longer than the list, with a button picked, the list shows its end.
+        // On a page longer than the list, a button picked (as the mouse over it picks it)
+        // leaves the list where it was: at its top on a page just turned to.
         for (value, _) in ITEMS[page].values {
             turn_to(&mut menu, value);
             menu.at = ITEMS.len() + CLOSE;
             let (list, first, visible) = menu.main_window();
             if list.len() > ROWS {
-                assert_eq!(first, list.len() - ROWS, "{value}");
+                assert_eq!(first, 0, "{value}");
                 assert_eq!(menu.hit_test(point_of(&menu, visible[1], false)).map(|h| h.row), Some(visible[1]));
             }
         }
@@ -6066,26 +6220,123 @@ mod tests {
         assert_eq!(crate::take_settings_menu_wheel_notches(), -2);
         crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
 
+        // A list that fits in the box does not move, and the wheel does not go round its ends.
         let mut menu = blank_menu();
-        menu.note = CONFIRM_PRELOAD.to_owned();
-        // In the order drawn: the tabs, then PRESETS (picked), then the page's settings.
-        let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
-        let drawn: Vec<usize> = std::iter::once(page).chain(menu.rows().into_iter().filter(|&r| r != page)).collect();
-        assert_eq!(drawn[1], menu.at);
-        menu.scroll(-2);
-        assert_eq!(menu.at, drawn[3]);
-        assert!(menu.note.is_empty());
-        assert!(menu.changed);
-        menu.scroll(1);
-        assert_eq!(menu.at, drawn[2]);
-
         menu.picking = true;
         menu.imports = vec!["a.zip".to_owned(), "b.zip".to_owned()];
         menu.import_at = 0;
-        menu.scroll(1);
-        assert_eq!(menu.import_at, 2);
-        menu.scroll(-1);
+        menu.changed = false;
+        menu.scroll(1, None);
+        menu.scroll(-1, None);
         assert_eq!(menu.import_at, 0);
+        assert!(!menu.changed);
+
+        // A long one scrolls by Windows' wheel lines; the line picked stays shown.
+        let lines = wheel_lines(ROWS);
+        menu.imports = (0..30).map(|i| format!("save-{i}.zip")).collect();
+        let total = menu.imports.len() + 1;
+        menu.note = CONFIRM_IMPORT.to_owned();
+        menu.scroll(-1, None);
+        let top = lines.min(total - ROWS);
+        assert_eq!(menu.visible_layout().1[0], top);
+        assert_eq!(menu.import_at, top);
+        assert!(menu.note.is_empty());
+        assert!(menu.changed);
+        menu.scroll(-64, None);
+        assert_eq!(menu.visible_layout().1[0], total - ROWS);
+        assert_eq!(*menu.visible_layout().1.last().unwrap(), total - 1);
+        menu.scroll(64, None);
+        assert_eq!(menu.visible_layout().1[0], 0);
+        assert_eq!(menu.import_at, ROWS - 1);
+
+        // With the mouse over the list, the line picked is the one now under it.
+        let pos = point_of(&menu, 2, false);
+        menu.scroll(-1, Some(pos));
+        let shown = menu.visible_layout().1;
+        assert_eq!(shown[0], top);
+        assert_eq!(menu.import_at, shown[2]);
+    }
+
+    /// A tab under the mouse is lit (as is the Q or E box), and goes dark when the mouse leaves it.
+    #[test]
+    fn a_tab_under_the_mouse_is_lit() {
+        let mut menu = blank_menu();
+        let layout = Layout::new(ui_scale(1080));
+        let (box_x, box_y, ..) = layout.placed((1920, 1080));
+        let (_, hits) = render_hits(&menu.view(), &layout).unwrap();
+        let centre = |r: [u32; 4]| (box_x + (r[0] + r[2]) / 2, box_y + (r[1] + r[3]) / 2);
+        let shown = menu.tab();
+        let other = (0..TABS.len()).find(|&t| t != shown).unwrap();
+        menu.changed = false;
+        menu.handle_hover(Some(centre(hits.tabs[2 + other].1)));
+        assert_eq!(menu.hover_tab, Some(2 + other));
+        assert_eq!(menu.view().hover_tab, Some(2 + other));
+        assert!(menu.changed);
+        assert_eq!(menu.tab(), shown, "hovering does not turn the page");
+        menu.handle_hover(Some(centre(hits.tabs[0].1)));
+        assert_eq!(menu.hover_tab, Some(0));
+        menu.handle_hover(Some(point_of(&menu, menu.main_visible_rows()[1], false)));
+        assert_eq!(menu.hover_tab, None);
+        menu.handle_hover(Some(centre(hits.tabs[2].1)));
+        menu.handle_hover(None);
+        assert_eq!(menu.hover_tab, None);
+    }
+
+    /// The list stays put under the mouse: hovering a row, the tabs or a button picks it
+    /// without scrolling, and the arrow keys scroll only past the edge, one line at a time.
+    #[test]
+    fn a_list_scrolls_only_past_its_edge_never_under_the_mouse() {
+        assert_eq!(first_shown(0, 5, 31, 9), 0);
+        assert_eq!(first_shown(0, 9, 31, 9), 1);
+        assert_eq!(first_shown(4, 4, 31, 9), 4);
+        assert_eq!(first_shown(4, 3, 31, 9), 3);
+        assert_eq!(first_shown(11, 0, 31, 9), 0);
+        assert_eq!(first_shown(0, 30, 31, 9), 22);
+        assert_eq!(first_shown(9, 2, 3, 9), 0);
+
+        let mut menu = blank_menu();
+        menu.picking = true;
+        menu.imports = (0..30).map(|i| format!("save-{i}.zip")).collect();
+        menu.import_at = 0;
+        assert_eq!(menu.visible_layout().1[0], 0);
+        // The bottom row under the mouse is picked, and the list does not move.
+        menu.handle_hover(Some(point_of(&menu, ROWS - 1, false)));
+        assert_eq!(menu.import_at, ROWS - 1);
+        assert_eq!(menu.visible_layout().1[0], 0);
+        menu.handle_hover(Some(point_of(&menu, ROWS - 2, false)));
+        assert_eq!(menu.import_at, ROWS - 2);
+        assert_eq!(menu.visible_layout().1[0], 0);
+        // A step past the bottom edge moves it one line, and back up within it does not.
+        menu.import_at = ROWS;
+        assert_eq!(menu.visible_layout().1[0], 1);
+        menu.import_at = ROWS - 1;
+        assert_eq!(menu.visible_layout().1[0], 1);
+        menu.import_at = 1;
+        assert_eq!(menu.visible_layout().1[0], 1);
+        menu.import_at = 0;
+        assert_eq!(menu.visible_layout().1[0], 0);
+
+        // The settings: picking the tabs or a button leaves a scrolled page where it is,
+        // and another page starts at its top.
+        let mut menu = blank_menu();
+        let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
+        let long = ITEMS[page].values.iter().map(|(v, _)| *v).find(|v| {
+            turn_to(&mut menu, v);
+            menu.main_window().0.len() > ROWS
+        });
+        let Some(long) = long else { return };
+        turn_to(&mut menu, long);
+        let (list, ..) = menu.main_window();
+        menu.at = *list.last().unwrap();
+        let (_, first, _) = menu.main_window();
+        assert_eq!(first, list.len() - ROWS);
+        menu.at = page;
+        assert_eq!(menu.main_window().1, first);
+        menu.at = ITEMS.len() + CLOSE;
+        assert_eq!(menu.main_window().1, first);
+        let other = ITEMS[page].values.iter().map(|(v, _)| *v).find(|v| *v != long).unwrap();
+        turn_to(&mut menu, other);
+        assert_eq!(menu.main_window().1, 0);
     }
 
     /// A key that could not be written to `bindings.ini` is not shown as the line's key, and
@@ -6246,12 +6497,12 @@ mod tests {
                     })
                     .collect();
                 for rows in rows.chunks(ROWS) {
-                    let view = View { title: TITLE, hint: "", help: "", lead: None, rows: rows.to_vec(), picked: None, about: [""; 3], about_colour: theme::CYAN, note: String::new(), tabs: Some((0, false)), scroll: (0, 0) };
+                    let view = View { title: TITLE, hint: "", help: "", lead: None, rows: rows.to_vec(), picked: None, about: [""; 3], about_colour: theme::CYAN, note: String::new(), tabs: Some((0, false)), hover_tab: None, scroll: (0, 0) };
                     assert_fits(&view, &l, &mut m);
                 }
             }
             let actions: Vec<Row> = ACTIONS.iter().map(|a| Row::Line { text: menu_text(a).to_owned(), colour: theme::TEXT, strong: true, action: true }).collect();
-            let view = View { title: TITLE, hint: "", help: "", lead: None, rows: actions, picked: None, about: [""; 3], about_colour: theme::CYAN, note: String::new(), tabs: Some((0, false)), scroll: (0, 0) };
+            let view = View { title: TITLE, hint: "", help: "", lead: None, rows: actions, picked: None, about: [""; 3], about_colour: theme::CYAN, note: String::new(), tabs: Some((0, false)), hover_tab: None, scroll: (0, 0) };
             assert_fits(&view, &l, &mut m);
         }
     }
