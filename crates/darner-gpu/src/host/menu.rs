@@ -244,6 +244,7 @@ const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 fn page_of(var: &str) -> &'static str {
     match var {
         X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
+        "DARNER_NO_VIGNETTE" | "DARNER_NO_AIM_VIGNETTE" | "DARNER_NO_SCREEN_GRADIENT" | "DARNER_NO_SCREEN_OVERLAY" | "DARNER_NO_LENS_FLARE" | "DARNER_NO_DOF" => "effects",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_EXPOSURE" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -542,6 +543,9 @@ const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ("DARNER_AMBIENT", "0.8"), ("DARNER_AMBIENT_SPECULAR", "1"), ("DARNER_AMBIENT_AIR", "1"), ("DARNER_PAINTED_EVERY", "4"), ("DARNER_TEXTURE_QUALITY", "")]),
 ];
 
+/// SCREEN EFFECTS: each is the game's own (ON) unless its `DARNER_NO_...` switch is `1`.
+const EFFECT: &[(&str, &str)] = &[("", "menu.value.on"), ("1", "menu.value.off")];
+
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
@@ -549,7 +553,7 @@ const ITEMS: &[Item] = &[
     // after that makes it CUSTOM.
     Item { var: PRESET, label: "menu.setting.presets", values: &[("custom", "menu.option.presets.custom"), ("ultra", "menu.option.presets.ultra"), ("low", "menu.option.presets.low"), ("medium", "menu.option.presets.medium"), ("high", "menu.option.presets.high"), ("veryhigh", "menu.option.presets.veryhigh"), ("max", "menu.option.presets.max")], live: false },
     // Which rows are shown under it (`page_of`).
-    Item { var: PAGE, label: "menu.setting.page", values: &[("picture", "menu.page.picture"), ("lighting", "menu.page.lighting"), ("memory", "menu.page.memory"), ("framegen", "menu.page.framegen"), ("display", "menu.page.display"), ("stats", "menu.page.stats"), ("controls", "menu.page.controls"), ("tools", "menu.page.tools"), ("advanced", "menu.page.advanced")], live: false },
+    Item { var: PAGE, label: "menu.setting.page", values: &[("picture", "menu.page.picture"), ("effects", "menu.page.effects"), ("lighting", "menu.page.lighting"), ("memory", "menu.page.memory"), ("framegen", "menu.page.framegen"), ("display", "menu.page.display"), ("stats", "menu.page.stats"), ("controls", "menu.page.controls"), ("tools", "menu.page.tools"), ("advanced", "menu.page.advanced")], live: false },
     // The size the game draws at: the Series X sizes, or in their place the Series S ones.
     Item { var: X_RES, label: "menu.setting.resolution", values: &[("1440", "2560X1440"), ("1080to1440", "menu.option.series_x_resolution.1080to1440"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "menu.setting.resolution", values: &[("720", "menu.option.series_s_resolution.720"), ("626", "1113X626"), ("540", "960X540"), ("360", "menu.option.series_s_resolution.360")], live: false },
@@ -648,6 +652,13 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_THIN", label: "menu.setting.thin_lists", values: ON_UNSET, live: false },
     Item { var: "DARNER_JOIN_PARTS", label: "menu.setting.join_parts", values: &[("8", "8"), ("", "menu.option.join_parts.default")], live: false },
     Item { var: "DARNER_ASYNC_SUBMIT", label: "menu.setting.async_submit", values: UNSET_ON, live: false },
+    // SCREEN EFFECTS: read at the start (`shader_cache`, `darner_loader::vi_patch`).
+    Item { var: "DARNER_NO_VIGNETTE", label: "menu.setting.vignette", values: EFFECT, live: false },
+    Item { var: "DARNER_NO_AIM_VIGNETTE", label: "menu.setting.aim_vignette", values: EFFECT, live: false },
+    Item { var: "DARNER_NO_SCREEN_GRADIENT", label: "menu.setting.screen_gradient", values: EFFECT, live: false },
+    Item { var: "DARNER_NO_SCREEN_OVERLAY", label: "menu.setting.screen_overlay", values: EFFECT, live: false },
+    Item { var: "DARNER_NO_LENS_FLARE", label: "menu.setting.lens_flare", values: EFFECT, live: false },
+    Item { var: "DARNER_NO_DOF", label: "menu.setting.depth_of_field", values: EFFECT, live: false },
     // TOOLS: where our files are kept (`folder_choices`).
     Item { var: HOME_ROW, label: "menu.setting.data_folder", values: &[("", "menu.option.data_folder.default")], live: false },
     Item { var: CACHE_ROW, label: "menu.setting.shader_cache_folder", values: &[("", "menu.option.shader_cache_folder.default")], live: false },
@@ -1021,6 +1032,36 @@ fn about_item(var: &str) -> [&'static str; 3] {
         "DARNER_ASYNC_SUBMIT" => [
             "menu.setting.async_submit.help.1",
             "menu.setting.async_submit.help.2",
+            "",
+        ],
+        "DARNER_NO_VIGNETTE" => [
+            "menu.setting.vignette.help.1",
+            "menu.setting.vignette.help.2",
+            "",
+        ],
+        "DARNER_NO_AIM_VIGNETTE" => [
+            "menu.setting.aim_vignette.help.1",
+            "menu.setting.aim_vignette.help.2",
+            "",
+        ],
+        "DARNER_NO_SCREEN_GRADIENT" => [
+            "menu.setting.screen_gradient.help.1",
+            "menu.setting.screen_gradient.help.2",
+            "",
+        ],
+        "DARNER_NO_SCREEN_OVERLAY" => [
+            "menu.setting.screen_overlay.help.1",
+            "menu.setting.screen_overlay.help.2",
+            "",
+        ],
+        "DARNER_NO_DOF" => [
+            "menu.setting.depth_of_field.help.1",
+            "menu.setting.depth_of_field.help.2",
+            "",
+        ],
+        "DARNER_NO_LENS_FLARE" => [
+            "menu.setting.lens_flare.help.1",
+            "menu.setting.lens_flare.help.2",
             "",
         ],
         MFG => ABOUT_MFG,
@@ -1738,8 +1779,9 @@ const BUTTONS_TOP: f32 = 548.0;
 const BUTTON_H: f32 = 36.0;
 const ABOUT_LEFT: f32 = 800.0;
 /// The tabs: one for each page of the PAGE row, in its order.
-const TABS: [&str; 9] = [
+const TABS: [&str; 10] = [
     "menu.tab.picture",
+    "menu.tab.effects",
     "menu.tab.lighting",
     "menu.tab.memory",
     "menu.tab.framegen",
@@ -5673,15 +5715,15 @@ mod tests {
     fn a_click_on_a_tab_or_q_and_e_turns_the_page() {
         let mut menu = blank_menu();
         let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
-        menu.handle_left_click(Some(BoxHit { row: page, step: 0, tab: Some(6) }));
+        menu.handle_left_click(Some(BoxHit { row: page, step: 0, tab: Some(7) }));
         assert_eq!((menu.values[page].as_str(), menu.at), ("controls", page));
         menu.turn_page(1);
         assert_eq!(menu.values[page], "tools");
         menu.turn_page(-1);
         menu.turn_page(-1);
         assert_eq!(menu.values[page], "stats");
-        assert_eq!(menu.tab(), 5);
-        assert_eq!(menu.view().tabs, Some((5, true)));
+        assert_eq!(menu.tab(), 6);
+        assert_eq!(menu.view().tabs, Some((6, true)));
         // A full turn comes back.
         for _ in 0..TABS.len() {
             menu.turn_page(1);

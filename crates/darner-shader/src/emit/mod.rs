@@ -766,6 +766,8 @@ pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R 
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -789,6 +791,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
     }
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

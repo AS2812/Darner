@@ -1117,6 +1117,13 @@ fn players_own(key: &str) -> bool {
         "DARNER_REFLEX",
         "DARNER_KEY_STICK_MENU",
         "DARNER_SHOW_CONSOLE",
+        // (SCREEN EFFECTS rows of F1.)
+        "DARNER_NO_VIGNETTE",
+        "DARNER_NO_AIM_VIGNETTE",
+        "DARNER_NO_SCREEN_GRADIENT",
+        "DARNER_NO_SCREEN_OVERLAY",
+        "DARNER_NO_LENS_FLARE",
+        "DARNER_NO_DOF",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }
@@ -4121,6 +4128,7 @@ DARNER_MENU_S_RES=360
         let _ = std::fs::remove_dir_all(&dir);
         // The switch is the player's own line for the settings-version question; the picks never are.
         assert!(players_own(AUTO_SWITCHES));
+        assert!(players_own("DARNER_NO_VIGNETTE") && players_own("DARNER_NO_LENS_FLARE"));
         assert!(!players_own("DARNER_PIPELINE_WORKERS") && !players_own("DARNER_TEXTURE_ROOM_PERCENT"));
     }
 

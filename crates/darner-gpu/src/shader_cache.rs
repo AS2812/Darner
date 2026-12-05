@@ -428,9 +428,50 @@ fn variant_key(
     key
 }
 
+/// The PostFX effects left out of the translations: `DARNER_NO_VIGNETTE=1`,
+/// `DARNER_NO_SCREEN_OVERLAY=1`, `DARNER_NO_SCREEN_GRADIENT=1`,
+/// `DARNER_NO_DOF=1` (`darner_shader::emit::Strips`).
+fn postfx_asked() -> darner_shader::emit::Strips {
+    static ASKED: OnceLock<darner_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        let asked = darner_shader::emit::Strips {
+            vignette: on("DARNER_NO_VIGNETTE"),
+            overlay: on("DARNER_NO_SCREEN_OVERLAY"),
+            gradient: on("DARNER_NO_SCREEN_GRADIENT"),
+            dof: on("DARNER_NO_DOF"),
+        };
+        if asked.any() {
+            tracing::info!(?asked, "PostFX effects are left out");
+        }
+        asked
+    })
+}
+
+/// The key of a program translated without some of its effects: apart from
+/// the plain one, which stays as it was. No other shader's key changes.
+fn postfx_key(key: [u8; 32], strips: darner_shader::emit::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return key;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&key);
+    hasher.update(b"postfx strips");
+    hasher.update(&[u8::from(strips.vignette), u8::from(strips.overlay), u8::from(strips.gradient)]);
+    // (only when set, so the keys made before it stay as they were)
+    if strips.dof {
+        hasher.update(b"dof");
+    }
+    *hasher.finalize().as_bytes()
+}
+
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
+    let strips = emit::postfx_strips_for(container, postfx_asked());
+    if strips.any() {
+        tracing::debug!(?strips, "a program translated without PostFX effects");
+    }
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
@@ -441,7 +482,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = emit::with_postfx_strips(strips, || if masked { emit::with_pixel_mask(run) } else { run() });
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -457,7 +498,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -1108,6 +1149,22 @@ mod tests {
         );
         assert_eq!(opt_in_on, opt_in_builder_off, "opt-in no-hit shares one key");
         assert_ne!(default_key, opt_in_on, "DARNER_BVH_NO_HIT=1 must use a distinct key");
+    }
+
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        use darner_shader::emit::Strips;
+        let none = Strips::default();
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { overlay: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+        ];
+        assert!(keys[..3].iter().all(|&k| k != keys[3] && k != [7; 32]));
+        assert!(keys.iter().all(|&k| k != [7; 32]));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
     }
 
     /// Every switch the translator reads (`darner_shader::emit::SWITCHES`,
