@@ -1678,14 +1678,16 @@ pub(crate) fn simulation_end(frame: u32) {
 
 /// Called right before the first host `ExecuteCommandLists` of a frame to
 /// mark the start of GPU command-list submission (`RENDER_SUBMIT_START`).
-pub(crate) fn render_submit_begin() {
+/// `frame`: the title's frame the lists were submitted in, counted as
+/// `simulation_begin` counts it (`queue::presented() + 1` on the title's
+/// thread), so a frame id's markers are one title frame's. Not read here:
+/// the line (`queue::behind`) runs a frame's submissions after the title has
+/// presented it, and they then took the next frame's id.
+pub(crate) fn render_submit_begin(frame: u64) {
     if !pcl_active() {
         return;
     }
-    // The title's frame being made, counted as `simulation_begin` counts it
-    // (`queue::presented`), so a frame id's markers are one title frame's:
-    // the host's presents run behind the title's with the relay.
-    let frame = (crate::queue::presented().wrapping_add(1) as u32).max(1);
+    let frame = (frame as u32).max(1);
     if !advance_frame(&RENDER_SUBMIT_FRAME, frame) {
         return;
     }
