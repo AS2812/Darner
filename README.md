@@ -518,7 +518,7 @@ suggests what to change.
 | Setting | Options | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
 | **PRESETS** | CUSTOM, ULTRA PERFORMANCE, LOW, MEDIUM, HIGH, VERY HIGH, MAX (HIGHEST QUALITY) | **CUSTOM** | Sets resolution, console, DLSS, ray tracing and the lighting rows at once (see the table below). Changing any of those rows afterwards turns it back to CUSTOM. Needs a restart. | The biggest single lever. ULTRA PERFORMANCE gives the most fps and uses the least memory. MAX is the heaviest by far. |
-| **PAGE** | PICTURE, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY AND INFO, STATS PANEL, CONTROLS, TOOLS, ADVANCED | **PICTURE** | Which group of settings is shown. Never saved. The menu always opens on PICTURE. | None. |
+| **PAGE** | PICTURE, SCREEN EFFECTS, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY AND INFO, STATS PANEL, CONTROLS, TOOLS, ADVANCED | **PICTURE** | Which group of settings is shown. Never saved. The menu always opens on PICTURE. | None. |
 
 What each preset sets:
 
@@ -546,6 +546,20 @@ passes (see LIGHTING) stay at their defaults in every preset.
 | **RAY TRACING** | OFF, SOFTWARE, HARDWARE | **OFF** | The game's ray-traced light, shadows and reflections. SOFTWARE runs them in shaders. HARDWARE runs them on the card's RT cores and is still a trial. With OFF, the LIGHT ESTIMATE stands in for them. | **Big GPU cost** either way. HARDWARE also uses a lot more VRAM (above 10 GB at Max). OFF is by far the fastest. |
 | **GPU** | AUTO, then each graphics card in the PC | **AUTO** | Which card runs the game on a PC with more than one. AUTO uses the card the monitor is plugged into, otherwise the one with the most memory. | Pick your fastest card if AUTO picks wrong. |
 | **FRAME RATE CAP** | NONE, 120, 60, 30 (THE GAME) | **NONE** | The most frames per second shown. 30 is what the console runs at. | A cap that your PC can always reach keeps frame pacing even, the card cooler and quieter. It never raises fps. |
+
+### SCREEN EFFECTS
+
+All are ON by default, as the game draws them. Each needs a restart. See
+[Turning screen effects off](#turning-screen-effects-off).
+
+| Setting | What OFF removes |
+| --- | --- |
+| **VIGNETTE** | The picture's own vignette |
+| **AIM AND SPEED VIGNETTE** | The darker vignette when aiming or moving fast |
+| **DARK SCREEN EDGES** | The darkening at the top, bottom and sides |
+| **SCREEN OVERLAY** | The full-screen texture over the picture |
+| **LENS FLARE** | Lens flare |
+| **DEPTH OF FIELD** | The blur of what is nearer or farther than the focus |
 
 ### LIGHTING
 
@@ -680,6 +694,27 @@ only to test a problem, and change it back if nothing improves.
 - **Too dark**: raise LIGHT ESTIMATE to 1, or use GRAY SHADOW LIFT.
 - **Odd colors in reflections**: turn REFLECTION ESTIMATE off.
 - **Picture broken after an update**: TOOLS > CLEAR SHADER CACHE, then RESET ALL TO PLAY DEFAULTS if it is still broken.
+
+## Turning screen effects off
+
+**F1 > EFFECTS** (the SCREEN EFFECTS page) has a row for each: set it to OFF, then SAVE AND RESTART NOW.
+Behind the rows are these switches, all off by default (ported from VIda):
+
+| Switch | What it removes |
+| --- | --- |
+| `DARNER_NO_VIGNETTE=1` | The picture's own vignette |
+| `DARNER_NO_SCREEN_GRADIENT=1` | The dark edges: the top, bottom and sides darkened, most at night |
+| `DARNER_NO_SCREEN_OVERLAY=1` | The whole-screen texture blended over the picture (an experiment in VIda against a dark band at the top) |
+| `DARNER_NO_AIM_VIGNETTE=1` | The darker vignette when aiming or moving fast. The exposure metering then stays as it is in those moments |
+| `DARNER_NO_LENS_FLARE=1` | Lens flare |
+| `DARNER_NO_DOF=1` | Depth of field |
+
+The first three and `DARNER_NO_DOF` change shaders, which are then translated again, once.
+`DARNER_NO_AIM_VIGNETTE` and `DARNER_NO_LENS_FLARE` patch the 1.0.2.1 executable; another build
+is left alone, and said so.
+
+`darner.exe play --set DARNER_NO_VIGNETTE=1 --set DARNER_NO_SCREEN_GRADIENT=1`, or the same
+`NAME=1` lines in `darner-settings.txt`.
 
 ## Every DARNER_ setting
 
