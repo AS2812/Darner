@@ -32,7 +32,7 @@ early development: one game runs so far, and compatibility with others varies.
 >
 > 1. **The play log**, in `%LOCALAPPDATA%\darner\logs\`: the newest
 >    `darner-play-<date>-<time>-<number>.log` (from `darner.exe`) or
->    `darner-nvidia-<date>-<time>.log` (from the script launcher). The window
+>    `darner-nvidia-<date>-<time>-<pid>.log` (from the script launcher). The window
 >    shows its path at the start, on the line `Log: ...`.
 > 2. **The crash log**: `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log`, and,
 >    if there is one from that run, the newest `darner-<date>-<time>-<number>.crash.log`
@@ -122,7 +122,7 @@ bindings file keeps the gamepad pictures.
   SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
   folder beside `darner.exe`. `darner.exe get-d3d12` does the same by hand,
   `Get-D3D12.cmd` does it for a build of your own (into `target\release\D3D12`),
-  and `scripts\play-nvidia.ps1` (and `PLAY_FRAMEGEN.cmd`)
+  and `scripts\build-darner.ps1` (and `PLAY_FRAMEGEN.cmd`)
   runs it when that folder is missing and no device runs shader model 6.6.
   The file is checked against Microsoft's signature and the tested SHA-256.
   Windows 11 keeps using its own runtime. A `D3D12` folder that is already
@@ -150,7 +150,8 @@ bindings file keeps the gamepad pictures.
   start and normally from then on. So the first start translates and builds
   every shader before the game's first frame, says so on the console, and then
   plays at the usual frame rate. It takes a while, and it doesn't happen again
-  for that version (a mark is kept in `%LOCALAPPDATA%\darner\warmed`). The
+  for that version (a mark is kept in `%LOCALAPPDATA%\darner\warmed`; a
+  `darner preload --all` of the game folder run beforehand leaves it too). The
   older behaviour, play ten seconds and start the game again, is still there:
   `--set DARNER_WARMUP_RESTART=10`.
 - <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
@@ -164,7 +165,7 @@ bindings file keeps the gamepad pictures.
   checked against the SHA-256 its author published) into
   `%LOCALAPPDATA%\darner\mfg-unlocker`, and every start loads it. Nothing is
   renamed or copied. The script launcher loads it too
-  (`scripts\play-nvidia.ps1`, and Steam through it): before, only
+  (`scripts\build-darner.ps1`, and Steam through it): before, only
   `darner play` did, so a start from the script carried the switch and no mod.
   What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
   GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
@@ -291,20 +292,24 @@ with "Desktop development with C++", then in PowerShell:
 git clone https://github.com/tyr0nsur/Darner.git
 cd Darner
 .\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
-first start builds the layer, which takes a few minutes.
+first start builds the layer, which takes a few minutes. Every start runs
+`cargo build` first, so after a `git pull` or a change of branch you play
+the code you have: cargo rebuilds only what changed, and with nothing
+changed it takes about a second. If the build fails, the script stops and
+does not start the previous `darner.exe`.
 
 **Fast and release builds**
 
 The build script runs a 'fast' build unless told otherwise. It uses every
 core on your machine, and skips optimising the whole program as one unit. This
-takes roughly 3 minutes from an empty build, instead of more than 10 minutes
-for a release build. The fast build may run slightly slower than a release
-build, so ensure that you run any performance checks against a release
-build.
+takes roughly 3 minutes from an empty build, instead of 10-15 minutes
+for a release build. The fast build will run slightly slower than a release
+build, so any performance checks against a fast build will not be accurate.
+Run performance testing against release (or fullrelease) builds only.
 
 There is a reminder for this displayed at the start of a build, to avoid
 confusion and mismatched performance tests.
@@ -313,27 +318,108 @@ confusion and mismatched performance tests.
 This is not a release build: This is a fast build (target/fast), which makes
 compiling much faster, at the cost of a slight performance penalty. If you are
 testing performance, or creating a release build, generate a fully optimized
-build using the -Build release parameter (At least 10-15 mins)
+build using the -Build release parameter (10-15 minutes).
+If this is a release for public consumption, use the 'fullrelease' build type,
+which can take over 1 hour to run
 ```
 
 The release build optimises the whole program as one unit, on one core at
-the end, which takes about 11 minutes on a 48-thread PC, most of it required
-after any change.
+the end, which takes 10-15 minutes.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build release
+powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build release
 ```
 
 | Build | Command | Where it goes | Use it for |
 |---|---|---|---|
 | fast (the script's default) | `cargo build --locked --profile fast -p darner` | `target\fast\darner.exe` | playing, development, testing |
 | release | `cargo build --release --locked -p darner` | `target\release\darner.exe` | the fully optimised game, frame rates, performance reports |
+| fullrelease | `scripts\pgo.ps1` (instrument, a recorded run, then use) | `target\fullrelease\release\darner.exe` (stage 1's instrumented exe in `target\pgo-stage1`) | release with profile-guided optimisation |
 
-The two are kept apart, so switching does not throw the other away, and
-they share the shader cache. The script builds only when that build's
-`darner.exe` is missing: after a `git pull` or a change of branch, run the
-build's `cargo` command above (or delete its `darner.exe`) before starting.
+The builds are kept apart, so switching does not throw another away, and
+they share the shader cache. The script runs the build's command at every
+start, so it is never out of date.
 `PLAY_FRAMEGEN.cmd` and `PLAY_FACES_FIX.cmd` still use the release build.
+
+The fullrelease build is the release build laid out by how the game actually
+runs (profile-guided optimisation, `scripts\pgo.ps1`), and is the completely
+optimised build, for releases for public consumption. It is not needed for
+anything else: use the normal release build for performance testing, and
+the fast build for normal development.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build fullrelease
+```
+
+Each start with it displays a reminder before building:
+
+```
+This is a fullrelease build (target/fullrelease): it generates a completely optimized
+build, laid out by how the game runs (profile-guided optimization), for releases
+for public consumption. It takes a long time: an instrumented build and a recorded
+run first, then a build that can take over 1 hour. For performance testing, use
+a release build (-Build release, 10-15 minutes); for normal development, use
+the fast build (the default, no -Build).
+```
+
+It needs `llvm-profdata` from Rust's `llvm-tools`. The script installs them
+(`rustup component add llvm-tools`) if they are missing, before it builds
+anything.
+
+It runs in two stages, one after the other, from one start:
+
+1. **Recording the profile.** The first start builds an instrumented exe (as
+   long as a release build) and plays it. It runs much slower while it
+   counts which code runs. It needs nobody at the controls: it presses Enter
+   (the pad's A) every 3 seconds until the world is first drawn, which passes
+   the start screens and continues your save, and then stops pressing
+   (`DARNER_KEYS_UNTIL=world`; keys of your own with `-More DARNER_KEYS=...`
+   replace these). Leave the window open: the game closes by itself 300
+   seconds after the world is first drawn, and writes the profile
+   (`-More DARNER_EXIT_AFTER_WORLD_S=600` for a longer run). Playing in the
+   world meanwhile, instead of standing still, widens the profile. The
+   timer starts in the world, not at the start: loading takes a few minutes
+   longer with this build, so the whole run is about 8 minutes. The console
+   counts down in red (`scheduled exit in 270 s`, every 30 seconds, then each
+   of the last 10), and says at the end whether the profile was recorded.
+   Closing the window yourself records nothing: the script stops there, and
+   the next start is this stage again.
+2. **Building with it.** When the profile is recorded, the script goes
+   straight on to build the optimised exe from it, which can take over 1 hour
+   (most of it on one core). It does not start the game: it displays where
+   the exe is and a command to test it, for example:
+
+   ```
+   fullrelease done (stage 2 took N min). The game was not started.
+   The optimised exe: C:\Darner\target\fullrelease\release\darner.exe
+   To test it, run this in PowerShell:
+     & 'C:\Darner\target\fullrelease\release\darner.exe' play 'D:\Games\MyDump\game_scarlett_master.exe'
+   ```
+
+   A start that finds the profile already recorded (stage 2 stopped part
+   way, say) goes straight to this stage. Later starts rebuild only after a
+   change, but any change in the code costs that build again.
+
+Before stage 2 the script displays a warning about this: if the build prints
+warnings like
+
+```
+warning: darner_gpu.450927a4375bea24-cgu.0: function control flow change detected (hash mismatch) _RNvMs14_NtCs5VtuJltvCRY_10darner_gpu4hostNtB6_5Meter5frame Hash = 236715437904150063 up to 3497485 count discarded
+```
+
+the code changed on disk since stage 1 recorded the profile, and those
+functions are built without it. One such warning, for `pgo_write_profile`, is
+expected: that function exists only to write the profile in stage 1, so it
+always differs. For any other, start it again with `-Rebuild`
+(`-Build fullrelease -Rebuild`): that deletes both stages' folders and the
+profile (`target\pgo-data`), and starts again from stage 1. The fullrelease build has its own folder
+(`target\pgo-stage1` and `target\fullrelease`, one per stage), so it never
+replaces the release build or is replaced by it. `-Rebuild` deletes both
+folders and the profile.
+
+`-Rebuild` works with every build: it deletes that build's `darner.exe` and
+`darner.pdb` before building (with fullrelease, the profile too). Restarts
+from the F1 menu do not pass it on.
 
 **Starting it through Steam (controller support)**
 
@@ -432,7 +518,7 @@ suggests what to change.
 | Setting | Options | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
 | **PRESETS** | CUSTOM, ULTRA PERFORMANCE, LOW, MEDIUM, HIGH, VERY HIGH, MAX (HIGHEST QUALITY) | **CUSTOM** | Sets resolution, console, DLSS, ray tracing and the lighting rows at once (see the table below). Changing any of those rows afterwards turns it back to CUSTOM. Needs a restart. | The biggest single lever. ULTRA PERFORMANCE gives the most fps and uses the least memory. MAX is the heaviest by far. |
-| **PAGE** | PICTURE, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY AND INFO, STATS PANEL, CONTROLS, TOOLS, ADVANCED | **PICTURE** | Which group of settings is shown. Never saved. The menu always opens on PICTURE. | None. |
+| **PAGE** | PICTURE, SCREEN EFFECTS, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY AND INFO, STATS PANEL, CONTROLS, TOOLS, ADVANCED | **PICTURE** | Which group of settings is shown. Never saved. The menu always opens on PICTURE. | None. |
 
 What each preset sets:
 
@@ -453,13 +539,27 @@ passes (see LIGHTING) stay at their defaults in every preset.
 | Setting | Options | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
 | **RESOLUTION** (Series X) | 2560X1440, 1920X1080 TO 2560X1440, 3840X2160 | **2560X1440** | The size the game draws at. "1920x1080 to 2560x1440" draws at 1080p and shows the result at 1440p. | One of the largest GPU costs. 1440p draws about 1.8 times the pixels of 1080p. 4K draws 2.25 times the pixels of 1440p and uses much more VRAM. |
-| **RESOLUTION** (Series S) | 1280X720 (THE GAME), 1113X626, 960X540, 640X360 (ARMS FLICKER) | **1280X720 (THE GAME)** | These sizes are for 1920x1080 output. At 1440p or 4K the row shows the selected mode and, with DLSS configured, the scene size it targets if DLSS starts. For example, 4K Ultra Performance targets 1280x720. Without DLSS the output stays at 1080p. No DLAA on Series S: it stops the game during boot. | Smaller is faster. Avoid 640x360: the character's arms flicker. |
+| **RESOLUTION** (Series S) | 1280X720 (THE GAME), 1113X626, 960X540, 640X360 (ARMS FLICKER) | **1280X720 (THE GAME)** | These sizes are for 1920x1080 output. With DLSS configured at 1440p or 4K, the row shows the mode and scene size DLSS will target if it starts. Select the row to see the mode you chose. For example, Quality at 4K targets Ultra Performance at 1280x720. Without DLSS the output stays at 1080p. No DLAA on Series S: it stops the game during boot. | Smaller is faster. Avoid 640x360: the character's arms flicker. |
 | **CONSOLE** | SERIES X, SERIES S (FASTER) | **SERIES X** | Which Xbox the game believes it runs on. Series X has more detail, longer view distance and larger textures. Series S is the cut-down version. | **Series S is much lighter** on GPU, CPU, RAM and VRAM. Use it on 8 GB cards or slower PCs. Series X looks better. |
 | **DLSS/FSR4** | QUALITY, BALANCED, PERFORMANCE, ULTRA PERFORMANCE, DLAA (NATIVE), OFF | **QUALITY** | NVIDIA upscaling, or with FRAME GEN TYPE FSR 4 the scale of AMD's FSR 4 upscaler (then OFF is QUALITY). The game draws a smaller picture and DLSS (or FSR 4) rebuilds it at full size. DLAA draws at full size and only smooths edges. DLSS needs an RTX card. OFF shows the picture exactly as the game draws it. | Quality > Balanced > Performance > Ultra Performance, from best looking to fastest. DLAA is the slowest DLSS mode (native resolution) and the sharpest. OFF costs nothing extra but has no upscaling. |
 | **DLSS MODEL** | DEFAULT, AUTO (BY MODE), K, J, M, L | **DEFAULT** | Which DLSS model does the upscaling. DEFAULT is the one the game ships with. AUTO uses NVIDIA's recommendation for the mode: M for Performance, L for Ultra Performance, K otherwise. | Small differences in sharpness and ghosting. The newer models (K, M, L) cost a little more GPU time. |
 | **RAY TRACING** | OFF, SOFTWARE, HARDWARE | **OFF** | The game's ray-traced light, shadows and reflections. SOFTWARE runs them in shaders. HARDWARE runs them on the card's RT cores and is still a trial. With OFF, the LIGHT ESTIMATE stands in for them. | **Big GPU cost** either way. HARDWARE also uses a lot more VRAM (above 10 GB at Max). OFF is by far the fastest. |
 | **GPU** | AUTO, then each graphics card in the PC | **AUTO** | Which card runs the game on a PC with more than one. AUTO uses the card the monitor is plugged into, otherwise the one with the most memory. | Pick your fastest card if AUTO picks wrong. |
 | **FRAME RATE CAP** | NONE, 120, 60, 30 (THE GAME) | **NONE** | The most frames per second shown. 30 is what the console runs at. | A cap that your PC can always reach keeps frame pacing even, the card cooler and quieter. It never raises fps. |
+
+### SCREEN EFFECTS
+
+All are ON by default, as the game draws them. Each needs a restart. See
+[Turning screen effects off](#turning-screen-effects-off).
+
+| Setting | What OFF removes |
+| --- | --- |
+| **VIGNETTE** | The picture's own vignette |
+| **AIM AND SPEED VIGNETTE** | The darker vignette when aiming or moving fast |
+| **DARK SCREEN EDGES** | The darkening at the top, bottom and sides |
+| **SCREEN OVERLAY** | The full-screen texture over the picture |
+| **LENS FLARE** | Lens flare |
+| **DEPTH OF FIELD** | The blur of what is nearer or farther than the focus |
 
 ### LIGHTING
 
@@ -579,7 +679,7 @@ only to test a problem, and change it back if nothing improves.
 | **NARROW GPU BARRIERS** | OFF, ON | **OFF** | The waits between pieces of GPU work cover only what is used instead of everything. | Can be faster. Turn it OFF if the picture breaks. |
 | **INDIRECT BATCH** | 2, 1, 0 OFF | **2** | Draws the game lets the card work out are sent in batches. Higher stages batch more. Lower it if parts of the picture go missing. | 2 is **faster** (less CPU). |
 | **CARD COMPARES FROM (KB)** | 64, 1024 | **64** | The smallest game buffer whose changes are checked on the card instead of the CPU. 64 checks more buffers on the card. | 64 uses **less CPU**, a little more **VRAM**. |
-| **CONSTANTS HEAP IN PLACE** | OFF, ON | **OFF** | The game's small graphics heap lives in card memory directly instead of as copies. | A test. Turn it OFF if the picture breaks. |
+| **CONSTANTS HEAP IN PLACE** | AUTO, OFF, ON | **AUTO** | The game's small graphics heap lives in card memory directly instead of as copies. With AUTO nothing is placed: the heap is not arranged for it. | A test. Turn it OFF if the picture breaks. |
 | **THIN LISTS** | ON, OFF | **ON** | The game's drawing calls are recorded on this program's own threads. Frame generation needs this or ASYNC SUBMIT. | Usually **faster**. |
 | **JOIN PARTS** | 8, 1 (OFF) | **8** | How many parts of the game's work are sent to the card as one. 8 sends fewer, bigger pieces. | 8 uses **less CPU**. |
 | **ASYNC SUBMIT (FRAME GEN WITHOUT THIN)** | OFF, ON | **OFF** | Work for the card is sent from a separate thread, in order. Lets frame generation run with THIN LISTS off. | Only needed with THIN LISTS off. |
@@ -594,6 +694,27 @@ only to test a problem, and change it back if nothing improves.
 - **Too dark**: raise LIGHT ESTIMATE to 1, or use GRAY SHADOW LIFT.
 - **Odd colors in reflections**: turn REFLECTION ESTIMATE off.
 - **Picture broken after an update**: TOOLS > CLEAR SHADER CACHE, then RESET ALL TO PLAY DEFAULTS if it is still broken.
+
+## Turning screen effects off
+
+**F1 > EFFECTS** (the SCREEN EFFECTS page) has a row for each: set it to OFF, then SAVE AND RESTART NOW.
+Behind the rows are these switches, all off by default (ported from VIda):
+
+| Switch | What it removes |
+| --- | --- |
+| `DARNER_NO_VIGNETTE=1` | The picture's own vignette |
+| `DARNER_NO_SCREEN_GRADIENT=1` | The dark edges: the top, bottom and sides darkened, most at night |
+| `DARNER_NO_SCREEN_OVERLAY=1` | The whole-screen texture blended over the picture (an experiment in VIda against a dark band at the top) |
+| `DARNER_NO_AIM_VIGNETTE=1` | The darker vignette when aiming or moving fast. The exposure metering then stays as it is in those moments |
+| `DARNER_NO_LENS_FLARE=1` | Lens flare |
+| `DARNER_NO_DOF=1` | Depth of field |
+
+The first three and `DARNER_NO_DOF` change shaders, which are then translated again, once.
+`DARNER_NO_AIM_VIGNETTE` and `DARNER_NO_LENS_FLARE` patch the 1.0.2.1 executable; another build
+is left alone, and said so.
+
+`darner.exe play --set DARNER_NO_VIGNETTE=1 --set DARNER_NO_SCREEN_GRADIENT=1`, or the same
+`NAME=1` lines in `darner-settings.txt`.
 
 ## Every DARNER_ setting
 
@@ -959,7 +1080,7 @@ For logs and tests:
 | `DARNER_RAW_HIGH` | 1 = on | off (not set) | *Advanced.* Lets some compute shaders whose memory addresses cannot be fully traced translate instead of being refused. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 | `DARNER_RAW_VIEWS` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Keeps a raw copy of every buffer view, for shaders that pick buffers by a number they compute. Needs a card that takes very large view tables. 0 makes such shaders read the game's views directly, as before. | Not measured. |
 | `DARNER_RAW_VIEW_CLAMP` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Raw buffer views are cut to the size of the buffer behind them. 0 uses the size the game asked for without checking. | Not measured. |
-| `DARNER_RDNA_FLOAT` | a number (bit set), 0 = none | all | *Advanced.* On AMD Radeon cards only: some console float operations are written as the card's own single instruction. No effect on NVIDIA cards. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | None on NVIDIA; faster on an RX 7900 XTX (18.4 to 17.6 ms). |
+| `DARNER_RDNA_FLOAT` | a number (bit set), 0 = none | all on AMD RDNA, 0 elsewhere | *Advanced.* Some console float operations use fewer host instructions. On AMD RDNA all bits count. On other cards `2` opts into the short legacy multiply, which can change the sign of zero. Changing the setting makes the shaders build again, so expect stutters until they are rebuilt. | Faster: RX 7900 XTX 18.4 to 17.6 ms; RTX 2080 Ti 2.9 ms off the card's frame (bit 2). |
 | `DARNER_ROOT_CACHE` | 0 = off | on (not set) | *Advanced.* Pipelines with the same layout share one compiled layout object instead of each making its own. | Faster pipeline creation, less memory. |
 | `DARNER_SAFE_SINGLE_WAVE` | 0 = off | on (not set) | *Advanced.* Some 64-thread compute shaders get an exact translation instead of an approximate one that broke sums and shared results. 0 was a test while foliage flickered. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 | `DARNER_SAMPLER_ORDER` | 0 = off | on (not set) | *Advanced.* Texture samplers are given to the driver in the same order every run, so the driver's own shader cache finds pipelines again. 0 makes them in whatever order comes, so pipelines get rebuilt every start. | Faster starts, fewer stutters; 0 brings shader rebuilds. |
@@ -1291,7 +1412,7 @@ For logs and tests:
 | `DARNER_PLACED_CONSTANTS` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Small data a drawing list reads right after a buffer copy earlier in the same list is snapshotted on the card, so it sees what the copy wrote. Only with buffer copies done on the card (DARNER_COPIES_IN_PLACE, on by default). | Not measured. |
 | `DARNER_PLACED_REUSE` | 1 = on | off (not set) | *Under test.* A buffer of placed constants that a descriptor slot still shows when its list is done waits aside and goes back to the card's scratch pool once the slot lets it go, instead of being let go. Without it nearly every placed constant takes a new buffer (a 10-minute RX 6700 XT run made 34,454, 126 s of making and 37 s waiting for them), which may be what fills a part of RDNA 2 cards' memory before they lose the device. The 10-second memory line counts them ("back later"). | Not measured. |
 | `DARNER_PORT_CBV_PLACE` | 0, 1 (0 = off) | 1 (on, only matters with DARNER_PORT_CONSTANTS=1) | *Advanced.* With the constants heap used in place, small data buffers in it are given to the card where they are instead of being copied. | Not measured. |
-| `DARNER_PORT_CONSTANTS` | 0, 1 (1 = on) | on (not set), except on RTX 30 cards | *Advanced.* The game's small graphics heap is used by the card directly where it lies in memory, instead of as copies, where the memory allows it. In players' logs of v2026.12.02.02 it placed nothing ("refused: not one stretch of a section"), so on or off made no difference there. A test. Also in F1: ADVANCED > CONSTANTS HEAP IN PLACE. | Measured much slower in one earlier test where it took effect (2.6 to 3.3 fps against 18.5 to 18.9 off: the card read it over the bus). Turn it off if the picture breaks. |
+| `DARNER_PORT_CONSTANTS` | 0, 1 (1 = on) | not set (AUTO in F1): the card side still looks for the heap, except on RTX 30 cards, but the heap is not arranged for it, so nothing is placed | *Advanced.* The game's small graphics heap is used by the card directly where it lies in memory, instead of as copies, where the memory allows it. In players' logs of v2026.12.02.02 it placed nothing ("refused: not one stretch of a section"), so on or off made no difference there. A test. Also in F1: ADVANCED > CONSTANTS HEAP IN PLACE. | Measured much slower in one earlier test where it took effect (2.6 to 3.3 fps against 18.5 to 18.9 off: the card read it over the bus). Turn it off if the picture breaks. |
 | `DARNER_QUICK_FIND` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Each drawing thread remembers its last answers to which buffer copy holds an address, instead of searching the shared list each time. | Faster: the search was 7% of the drawing threads' time. |
 | `DARNER_RANGE_LOCK` | 0, 1 (1 = on) | off (not set) | *Advanced.* Reads of game memory wait only for memory remaps that touch the same addresses, instead of for every remap. While the world streams, remaps happen most of the time. | Aims to cut waiting (up to 550 ms a frame summed over threads at scene changes in another fork); not on by default. |
 | `DARNER_RANGE_MEMO` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Each buffer copy remembers more of the ranges it already took whole, so a range asked for again is not read again. 0 remembers only the last and the longest. | Faster: some 60 MB a frame were being read again from game memory without it. |
@@ -1400,9 +1521,12 @@ For logs and tests:
 | --- | --- | --- | --- | --- |
 | `DARNER_CONTROLS` | keyboard, gamepad, dualsense, empty = auto | auto (not set) | Which input the game reads. Auto shows controller prompts (keyboard ones when mouse and keyboard is on); keyboard makes the game always see keyboard and mouse with keyboard prompts; gamepad and dualsense are controllers only, dualsense reading a PS5 controller directly. Also in F1: CONTROLS > CONTROLS. | None. |
 | `DARNER_DUALSENSE` | 0 = off, 1 = always, unset = auto | auto (not set) | Reading PlayStation controllers (DualSense and DualShock 4) directly. Auto reads them only while no Xbox-style controller is connected; 1 reads them alongside; 0 never. | None. |
-| `DARNER_DS_TRIGGERS` | 1, 2, 3 | off (not set) | 1: a DualSense read directly (`DARNER_DUALSENSE`) gets the title's adaptive-trigger effects (resistance and weapon stops over the part of the pull the title asks for, released when an effect ends) and trigger rumble as trigger vibration. 2: a fixed full-strength effect, to check that the pad takes it. 3: two of the title's PlayStation presets (brake curve on the left, rifle break on the right), to feel them. Only for the known build; any other leaves the triggers alone. | None. |
-| `DARNER_DS_TRIGGER_RUMBLE` | wall | vibration (not set) | With DARNER_DS_TRIGGERS=1: trigger rumble as a firm wall instead of a vibration. | None. |
-| `DARNER_DS_LIGHTBAR` | #RRGGBB, red, amber, magenta, white | the pad's own (not set) | The light bar colour of a DualSense read directly. | None. |
+| `DARNER_DS_TRIGGERS` | 0 = off, 1, 2, 3 | on with a PlayStation controller (not set) | On (unset or `1`): a DualSense read directly (`DARNER_DUALSENSE`) gets the title's adaptive-trigger effects, read as the PS5 build's handler reads them (feedback, per-zone feedback, weapon, vibration, per-zone vibration and slope on L2 and R2; each kept until the title changes or releases it, as in lobomfz/VIctory-xmem#273), the PS5 R2 vehicle throttle notch and PS5 rumble motor split (`lobomfz/VIctory-xmem#367`), and trigger rumble as trigger vibration. Both triggers are released when the pad connects. `0`: off. `2`: a fixed full-strength effect, to check that the pad takes it. `3`: two of the title's PlayStation presets (brake curve on the left, rifle break on the right), to feel them. Only for the known build; any other leaves the triggers alone. | None. |
+| `DARNER_DS_TRIGGER_RUMBLE` | wall | vibration (not set) | With DARNER_DS_TRIGGERS active: trigger rumble as a firm wall instead of a vibration. | None. |
+| `DARNER_DS_HAPTICS` | 0 = off, 1 = on | on with a PlayStation controller (not set) | The PS5 build's haptics on a DualSense's actuators: the title's `PadHaptics` submix (sounds meant for the pad) is played on channels 3 and 4 of the controller's USB audio endpoint through WASAPI, as the PS5 build does. Wired (USB) only. Only for the known build; any other leaves the mixer alone. From lobomfz/VIctory-xmem#273. | Next to none (one copy of 256 samples a mixer frame). |
+| `DARNER_HAPTICS_GAIN_DB` | a number of dB | 8 | With DARNER_DS_HAPTICS active: the haptics' gain. The title asks +14 dB on PC with a PS5 controller, which clips the loudest events. | None. |
+| `DARNER_HAPTICS_LOG` | 1 = on | off (not set) | With DARNER_DS_HAPTICS active: logs the haptics' levels and frame counts every 5 s. | None. |
+| `DARNER_DS_LIGHTBAR` | #RRGGBB, red, amber, magenta, white | the title's (not set) | The light bar colour of a DualSense read directly. Unset, with DARNER_DS_TRIGGERS active the light bar shows the colours the title's PS5 effects ask for (police lights and the like), as in lobomfz/VIctory-xmem#273. | None. |
 | `DARNER_GENERIC_PADS` | 0 = off | on (not set) | Reads generic USB and Bluetooth controllers that are neither Xbox nor PlayStation pads (no-name "USB Gamepad" pads, Logitech in DirectInput mode, Switch Pro Controller). 0 ignores them. | None. |
 | `DARNER_HID_PADS` | 0 = off | on (not set) | Reads a Stadia controller (USB or Bluetooth), which Windows does not show as an Xbox pad. 0 does not look for one. | None. |
 | `DARNER_TRAINER` | 1 = on | off (not set) | For a mod menu that runs inside the game (the Z-ROX trainer): it gets the controller's buttons through a shared page, so RB + D-pad left opens it, and while it is open the D-pad, A, B, LB and RB drive the menu, not the game. The page is Zettrox's (`cgbj-controller-hold.patch`, GPL-3.0). | None. |
@@ -1461,6 +1585,7 @@ For logs and tests:
 | `DARNER_MENU_CONSOLE` | series-x, series-s | series-x | Which Xbox the game believes it runs on, as saved by the F1 menu. Series X has more detail, longer view distance and larger textures; Series S is the cut-down version. Also in F1: PICTURE > CONSOLE. | Series S is much lighter on GPU, CPU, RAM and VRAM; use it on 8 GB cards or slower PCs. |
 | `DARNER_SKIP_TITLE_ASSERTS` | 1 = on | off (not set) | *Under test.* When the game stops on one of its own checks ("unhandled exception 0x80000003 ... breakpoint" in the play log) at a place where its code would go on, the check is stepped over and logged once instead. Seen at start (+0x31f50, +0x1dac734) and in the intro movies (+0x1330a44, #360). A check that failed may still end the game later. | None while nothing stops. |
 | `DARNER_SKIP_BINK` | 1 = movies that play once, all = every movie | off (not set) | Skips the game's videos until the game world is first shown. 1 skips logos and intros; all also skips looping videos such as menu backgrounds, which then stay dark. Videos during play (mission cutscenes) always play: skipping one crashed the game (#211). Also in F1: DISPLAY AND INFO > SKIP INTRO VIDEOS (1). | None. |
+| `DARNER_SKIP_START` | 1 = on | off (not set) | Answers the game's start screen for you: the one that waits for A (Enter on the keyboard) before anything loads. A is pressed for 0.2 s every 2 s on the controller the game sees, from the start until the game world is first shown, and not while the F1 menu is open. For unattended test and benchmark runs, and for going straight in. With DARNER_SKIP_BINK=1 the start needs no input at all. | None. |
 | `DARNER_ALLOW_MODDED` | 1 = on | off (not set) | *Advanced.* Lets the 1440p picture and the DLSS/FSR upscaling patches be applied to a game executable that is not the known retail build (for example a modded copy). Without it, such a copy is refused with a message instead of being patched. | None. |
 | `DARNER_CACHE_CORES` | 1 = on | off (not set) | *Advanced.* On processors with two parts, one with a larger cache (such as AMD X3D chips), keeps the whole game on the larger-cache part. Off: on a 9950X3D it lost about a third of the frame rate in cutscenes; only a boat scene gained about 9%. | Slower in most scenes in that test. |
 | `DARNER_CLZERO_ASK` | 1 = on | off (not set) | *Advanced.* When emulating console-only CPU instructions, ask Windows about the memory every time instead of remembering its answers. Remembering saved many seconds of CPU per frame. | 1 is much slower. |
@@ -1590,7 +1715,7 @@ For logs and tests:
 | `DARNER_IMAGE_WATCH` | name=offset:bytes, ... | off (not set) | Logs chosen values from the game's memory once a second, e.g. its own streaming counters, to compare two runs. |
 | `DARNER_INPLACE_PROBE` | 0, 1, 2 | 0 (off) | Tests what this PC's graphics driver allows for using memory in place, and writes a census of which game memory could be used that way to the log (30 and 150 seconds in). 2 also briefly opens a part of the game's own memory. |
 | `DARNER_INPLACE_PROBE_MB` | a number of MB (at most 1024) | 64 MB | How much memory the DARNER_INPLACE_PROBE test uses. |
-| `DARNER_LAND_READS` | 0, 1 (1 = on) | off (not set) | Counts whether the CPU reads what shaders wrote back into game memory before the card writes it again, and logs which ranges are never read (input for DARNER_LAND_LEAVE). |
+| `DARNER_LAND_READS` | 0, 1 (1 = on) | off (not set) | Counts whether the CPU reads what shaders wrote back into game memory before the card writes it again, and logs which ranges are never read (input for DARNER_LAND_LEAVE), and the places in Darner's code and in other code that touch them first, each named by its module (the game's own code is darner-image-….dll; a touch inside the C runtime's memcpy is put on its caller). |
 | `DARNER_LIST_PUT_CHECK` | 0, 1, 2 | 0 (off) | 1 logs the first time a drawing list's write position or limit is not zero where it should be, with the game code that called; 2 also sets them back to zero. |
 | `DARNER_LIST_SLOTS` | a comma list of shader hash prefixes | none (not set) | For frame listings: after a draw by one of the named pixel shaders, lists which textures it can pick and what the game and the program hold there. For texture bugs. |
 | `DARNER_LOG` | error, warn, info, debug, trace, or a filter | info | How much is written to the log. debug and trace write much more, but only in diagnostics builds; the normal release logs info and above. |
@@ -1724,6 +1849,7 @@ For logs and tests:
 | `DARNER_KEYS` | seconds:key, ... (e.g. 5:Enter) | off (not set) | Presses keys at set times after the start, with or without focus. For scripted test runs. |
 | `DARNER_KEYS_FILE` | a file path | off (not set) | Presses keys written to this file while the game runs (a test driver appends lines). For scripted test runs. |
 | `DARNER_KEYS_FROM` | world | from the start of input (not set) | With world, the times in DARNER_KEYS count from the first frame of the game world instead of from the start. |
+| `DARNER_KEYS_UNTIL` | world | to the end of the list (not set) | With world, DARNER_KEYS presses nothing from the first frame of the game world on: keys that only pass the start screens (the fullrelease build's profile run uses it). |
 | `DARNER_KNOWN_SHADERS` | a file path | not set | A saved shader cache that a developer test reads. |
 | `DARNER_LAND_LEAVE` | a file path | off (not set) | A file listing game memory ranges whose GPU writes are never copied back, made from a DARNER_LAND_READS census. A wrong list shows old data in the game. |
 | `DARNER_MEMBENCH_STRICT` | 0, 1 (1 = on) | off (not set) | For the memory benchmark test only: fails the test if memory that should be let go under pressure stays held. |
@@ -2129,7 +2255,7 @@ close" after 4-20 minutes.
   signatures, and the game still runs if you say no. Their licences don't let
   a repository carry them. `Get-NVIDIA-DLSS.cmd` does the same for a build of
   your own.
-- **For builds from source**: `scripts\play-nvidia.ps1` starts with the same
+- **For builds from source**: `scripts\build-darner.ps1` starts with the same
   shader settings as `darner.exe`, so a
   preloaded cache is used. For Steam, add `darner.exe` with
   `play "<path to game_scarlett_master.exe>"` as launch options.
@@ -2275,11 +2401,13 @@ cd Darner
 copy darner.example.toml darner.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 .\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
-scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 The first start builds the layer (a few minutes): the fast build, unless you
-add `-Build release` (see *Fast and release builds* near the top).
+add `-Build release` or `-Build fullrelease` (see *Fast and release builds*
+near the top). Every start runs `cargo build` first, which rebuilds only
+what changed.
 `Get-D3D12.cmd` puts its runtime beside the release build; for the fast one
 the script fetches it itself when Windows needs it. `Get-NVIDIA-DLSS.cmd` gets
 NVIDIA's files from
@@ -2289,7 +2417,7 @@ are saved beside them; this repository does not carry them and may not. Nothing
 is downloaded unless you run that file; `DARNER_STREAMLINE_DIR` names another
 folder if you have the Streamline SDK already.
 
-`scripts\play-nvidia.ps1` is the launcher for a build of your own; its options:
+`scripts\build-darner.ps1` is the launcher for a build of your own; its options:
 
 | Option | What |
 |---|---|
@@ -2304,7 +2432,9 @@ folder if you have the Streamline SDK already.
 | `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\darner\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-Build release` | the fully optimised build in `target\release` (about 11 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
+| `-Build release` | the fully optimised build in `target\release` (10-15 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
+| `-Build fullrelease` | the release build with profile-guided optimisation, in `target\fullrelease`: records a profile with an instrumented build, then builds with it (over 1 hour) and shows the exe and a command to test it, without starting the game; see *Fast and release builds*) |
+| `-Rebuild` | delete the build's `darner.exe` and `darner.pdb` before building; with `-Build fullrelease`, also the recorded profile, so stage 1 runs again (needed after "hash mismatch" warnings) |
 | `-More @{DARNER_X='1'}`, `-More DARNER_X=1` | add or override any switch (the second form where a hashtable cannot be written: PLAY_FRAMEGEN.cmd) |
 
 The script reads F1 settings from `darner-settings.txt` in `DARNER_HOME`

@@ -1,7 +1,7 @@
 //! `darner play`, and `darner` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\play-nvidia.ps1` does, built in.
+//! there is to start. What `scripts\build-darner.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`darner-settings.txt`), the logs and NVIDIA's
@@ -62,7 +62,7 @@ const EXACT64_NO_RT: &str = "71883e40620a567a+7168dd781ca7efb9";
 /// 2026-12-03: none on the house's windows without it, there again with it).
 const EXACT64_RT: &str = "1";
 
-/// The settings the title is started with (`scripts\play-nvidia.ps1` has
+/// The settings the title is started with (`scripts\build-darner.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
@@ -396,6 +396,68 @@ fn can_ask() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// A console read that a question started and gave up on. Its thread still waits in
+/// `read_line` and holds the console's input, so a read started after it would get only the
+/// line after the next one: the next question takes this read's line instead.
+type Unanswered = std::sync::Mutex<Option<std::sync::mpsc::Receiver<String>>>;
+static UNANSWERED: Unanswered = std::sync::Mutex::new(None);
+
+/// The line the player types for the question just printed, or `None` when `wait` ran out.
+/// Every question of the start asks here, so one given up on never takes the next one's answer.
+fn answer(wait: Option<std::time::Duration>) -> Option<String> {
+    answer_from(&UNANSWERED, wait, |typed_early| {
+        if typed_early {
+            use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE};
+            // SAFETY: the process's own input handle; one that is no console's only makes the call fail.
+            unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
+        }
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        line
+    })
+}
+
+/// [`answer`], with the place the unanswered read is kept and the way a line is read given.
+/// `read` is told whether to drop what is typed and not read yet.
+fn answer_from(
+    kept: &Unanswered,
+    wait: Option<std::time::Duration>,
+    read: impl FnOnce(bool) -> String + Send + 'static,
+) -> Option<String> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
+    // A line that is already there was typed before this question was shown: not its answer,
+    // and neither are the lines typed after it, which no read has taken yet.
+    let unanswered = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let early = unanswered.as_ref().map(|rx| rx.try_recv());
+    let typed_early = matches!(early, Some(Ok(_)));
+    let waiting = unanswered.filter(|_| matches!(early, Some(Err(TryRecvError::Empty))));
+    let rx = match (waiting, wait) {
+        (Some(rx), _) => rx,
+        (None, None) => return Some(read(typed_early)),
+        (None, Some(_)) => {
+            let (tx, rx) = channel();
+            std::thread::Builder::new()
+                .name("console-answer".into())
+                .spawn(move || {
+                    let _ = tx.send(read(typed_early));
+                })
+                .ok()?;
+            rx
+        }
+    };
+    let Some(wait) = wait else {
+        return rx.recv().ok();
+    };
+    match rx.recv_timeout(wait) {
+        Ok(line) => Some(line),
+        Err(RecvTimeoutError::Timeout) => {
+            *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
+            None
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 /// Whether the first-start offer is still due: auto-detect never wrote to this file (no
 /// `DARNER_MENU_AUTO` mark) and the offer was not made before.
 fn auto_offer_due(lines: &[(String, String)]) -> bool {
@@ -427,13 +489,7 @@ fn offer_auto_detect(home: &Path) {
     let _ = std::io::stdout().flush();
     // A start nobody watches (a launcher or script with a console of its own) must not wait
     // here for ever: the answer is read on a thread of its own and given up on after a while.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().name("auto-offer".into()).spawn(move || {
-        let mut answer = String::new();
-        let _ = std::io::stdin().read_line(&mut answer);
-        let _ = tx.send(answer);
-    });
-    let Ok(answer) = rx.recv_timeout(OFFER_WAIT) else {
+    let Some(answer) = answer(Some(OFFER_WAIT)) else {
         println!();
         println!("No answer: not applied. `darner rig --write` or F1 AUTO-DETECT applies them later.");
         if let Err(e) = darner_hle::settings::write(&file, &offered_note(&file)) {
@@ -590,7 +646,7 @@ pub(crate) struct Play {
 
 /// What a preload is, said before it begins.
 /// Play mode's default switches, `NAME=VALUE` a line ([`SETTINGS`]): `darner play-defaults`, read
-/// by `scripts\play-nvidia.ps1` so that its starts and `darner play`'s cannot drift apart (#205).
+/// by `scripts\build-darner.ps1` so that its starts and `darner play`'s cannot drift apart (#205).
 pub(crate) fn print_defaults() {
     for (name, value) in SETTINGS {
         println!("{name}={value}");
@@ -812,19 +868,55 @@ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: 
                 if crate::preload_resume::on() {
                     crate::preload_resume::clear(mark);
                 }
-                // The marker records a completed preload. Its presence alone matters.
-                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
-                });
-                if let Err(e) = written {
-                    println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
-                }
+                write_mark(mark);
             }
             println!("{}", tr_format("play.preload.finished", &[&minutes]));
         }
         Ok(s) => println!("{}", tr_format("play.preload.stopped", &[&s, &minutes])),
         Err(e) => println!("{}", tr_format("play.preload.spawn_failed", &[&e])),
     }
+}
+
+/// The marker records a completed preload. Its presence alone matters.
+fn write_mark(mark: &Path) {
+    let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+    });
+    if let Err(e) = written {
+        println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
+    }
+}
+
+/// `darner preload` from a shell or a script, over every known pipeline of the whole title:
+/// recorded as the first start's preload window records its own, in the mark the next
+/// `darner play` waits for ([`done_mark`], `shared`: DARNER_WARM_SHARED), so that start does not
+/// run the whole preload a second time (it did, 30.6 min, after a script's
+/// `darner preload <game folder> --all` that had just finished).
+/// Not with a named cache (benches, tests): the mark is for the default cache.
+pub(crate) fn record_preload(shared: bool) {
+    if darner_core::folders::cache_named() {
+        return;
+    }
+    let (Ok(home), Ok(program)) = (home(), std::env::current_exe()) else { return };
+    let by_content = shared.then(|| shared_mark(&home)).flatten();
+    if let Some(mark) = done_mark(&home, &program, by_content) {
+        write_mark(&mark);
+    }
+}
+
+/// A folder `darner preload` was given is the whole title when it is the one the preload window
+/// gives it: the folder of the game's executable (where `prepare` finds [`GAME`]), or the
+/// configured `game_dir`. A subfolder is not: `translate::precompile` reads only what it is given.
+pub(crate) fn is_title_folder(folder: &Path) -> bool {
+    let configured = darner_core::Config::load().ok().and_then(|c| c.game_dir);
+    title_folder_in(folder, configured.as_deref())
+}
+
+fn title_folder_in(folder: &Path, configured: Option<&Path>) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    folder.is_dir()
+        && (folder.join(GAME).is_file()
+            || configured.and_then(canonical).is_some_and(|c| canonical(folder) == Some(c)))
 }
 
 /// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
@@ -1040,6 +1132,7 @@ const SAFE_START_LEAVES_OUT: &[&str] = &[
     "DARNER_TEXTURE_QUALITY",
     "DARNER_FULLSCREEN",
     "DARNER_HDR",
+    "DARNER_ASPECT",
 ];
 
 /// Whether a Shift key is held as the program starts.
@@ -1060,6 +1153,7 @@ fn safe_start() -> bool {
 const SETTINGS_VERSION: u32 = 2;
 /// A `DARNER_MENU_` name: kept in the file by the menu, never a switch of the run.
 const SETTINGS_VERSION_KEY: &str = "DARNER_MENU_SETTINGS_VERSION";
+const UPDATE_CHECK: &str = "DARNER_UPDATE_CHECK";
 /// The version line a launcher puts in a settings file it makes (`darner rig`), so the next
 /// start has nothing to ask.
 pub(crate) fn settings_version() -> (&'static str, &'static str) {
@@ -1087,6 +1181,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_ADVISOR",
         // (The opt-out of the per-start picks, `auto_switches`: the player's own choice.)
         "DARNER_AUTO_SWITCHES",
+        UPDATE_CHECK,
         PRELOAD_JOBS,
         "DARNER_FPS_LINE",
         "DARNER_HUD_SIDE",
@@ -1101,6 +1196,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_DLSS_PRESET",
         "DARNER_MOVIE_GATE",
         "DARNER_SKIP_BINK",
+        "DARNER_SKIP_START",
         "DARNER_MFG_UNLOCKER",
         "DARNER_FORCE_MFG_RTX40",
         "DARNER_TEXTURE_QUALITY",
@@ -1117,6 +1213,14 @@ fn players_own(key: &str) -> bool {
         "DARNER_REFLEX",
         "DARNER_KEY_STICK_MENU",
         "DARNER_SHOW_CONSOLE",
+        "DARNER_LOG",
+        // (SCREEN EFFECTS rows of F1.)
+        "DARNER_NO_VIGNETTE",
+        "DARNER_NO_AIM_VIGNETTE",
+        "DARNER_NO_SCREEN_GRADIENT",
+        "DARNER_NO_SCREEN_OVERLAY",
+        "DARNER_NO_LENS_FLARE",
+        "DARNER_NO_DOF",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }
@@ -1285,7 +1389,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
-    if let Some(saved) = saved("DARNER_MENU_FRAMEGEN") {
+    let saved_framegen = saved("DARNER_MENU_FRAMEGEN");
+    if let Some(saved) = saved_framegen {
         let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
         if let Some(n) = n.filter(|n| *n >= 2) {
@@ -1396,6 +1501,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("DARNER_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("DARNER_MENU_") && k != "DARNER_REFLEX") {
+        // The old plain factor remains a fallback for files with no F1 choice.
+        if k == "DARNER_FRAMEGEN_X" && saved_framegen.is_some() {
+            continue;
+        }
         if k == "DARNER_TEXTURE_ROOM_PERCENT" {
             s.remove("DARNER_FRAMEGEN_ROOM_RESERVE");
         }
@@ -1467,6 +1576,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // The default exact programs follow ray tracing; any other value set by hand stays.
     if rt != "off" && s.get("DARNER_EXACT64").is_some_and(|v| v == EXACT64_NO_RT) {
         s.insert("DARNER_EXACT64".to_owned(), EXACT64_RT.to_owned());
+    }
+    // ASPECT RATIO is a Series X row: a value saved there is not used on Series S.
+    if series_s {
+        s.remove("DARNER_ASPECT");
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("DARNER_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -1546,8 +1659,8 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// The start of the built-in launcher's log names (scripts\play-nvidia.ps1's
-/// are `darner-nvidia-<date>-<time>.log`, kept apart from these).
+/// The start of the built-in launcher's log names (scripts\build-darner.ps1's
+/// are `darner-nvidia-<date>-<time>-<pid>.log`, kept apart from these).
 const LOG_PREFIX: &str = "darner-play-";
 
 /// The stamp of a log name of ours, or of one from before: `play-` until
@@ -1636,13 +1749,30 @@ fn tag_name(json: &str) -> Option<&str> {
     Some(&rest[..rest.find('"')?])
 }
 
+/// Whether `DARNER_UPDATE_CHECK=0` turns the update check off: `--set` first, then the settings
+/// file (darner-settings.txt), then the environment. The check runs in `play` itself, which
+/// gets the settings file's switches only when it starts the title, so the environment alone
+/// missed a `DARNER_UPDATE_CHECK=0` written there.
+fn update_check_off(menu: &[(String, String)], more: &[String], environment: Option<&str>) -> bool {
+    let set = more
+        .iter()
+        .map(|m| darner_core::renamed::new_names(m))
+        .filter_map(|m| {
+            let (k, v) = m.split_once('=')?;
+            (k.trim() == UPDATE_CHECK).then(|| v.trim().to_owned())
+        })
+        .next_back();
+    let saved = menu.iter().rev().find(|(k, _)| k == UPDATE_CHECK).map(|(_, v)| v.trim()).filter(|v| !v.is_empty());
+    set.as_deref().or(saved).or(environment).is_some_and(|v| v.trim() == "0")
+}
+
 /// Looks up the newest release in the background while the game starts, and when it is
 /// newer than this build says so in the console and at the top of the picture (the start
 /// notice is put together at the first frame, long after the answer comes). One small
 /// request for the release's name, with Windows' own curl.exe and a 5 s limit; nothing is
 /// downloaded or sent but the request. `DARNER_UPDATE_CHECK=0` turns it off.
-fn check_for_update() {
-    if std::env::var("DARNER_UPDATE_CHECK").is_ok_and(|v| v.trim() == "0") || release_of(darner_hle::start_notice::BUILD).is_none() {
+fn check_for_update(off: bool) {
+    if off || release_of(darner_hle::start_notice::BUILD).is_none() {
         return;
     }
     std::thread::spawn(|| {
@@ -1694,8 +1824,7 @@ fn offer_dlss(picked: bool) {
     println!("{}", tr("play.dlss.licence"));
     print!("{}", tr("play.download_multiple"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `darner get-dlss` fetches them\r\n");
@@ -1744,8 +1873,7 @@ fn offer_fsr(card: &str) {
     println!("{}", tr("play.fsr.download_size"));
     print!("{}", tr("play.download_multiple"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `darner get-fsr` fetches them\r\n");
@@ -1902,8 +2030,7 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     println!("frame generation (2x) on this card.");
     print!("{}", tr("play.mfg.enable_prompt"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     let _ = std::fs::create_dir_all(&to);
     if !answer.trim().to_ascii_lowercase().starts_with('y') {
         let _ = std::fs::write(&declined, "asked once; F1, MFG UNLOCKER turns it on\r\n");
@@ -1975,7 +2102,7 @@ pub(crate) fn load_mfg() {
     load_mfg_dll(&dll);
 }
 
-/// The same for `darner run` (what `scripts\play-nvidia.ps1` and the Steam program that runs
+/// The same for `darner run` (what `scripts\build-darner.ps1` and the Steam program that runs
 /// it start): that launcher only puts the F1 menu's `DARNER_MFG_UNLOCKER=1` into the
 /// environment and never named the DLL — that was `darner play`'s doing — so the mod was on in
 /// the settings and never loaded in a game started from the script. Loaded under the condition
@@ -2079,7 +2206,7 @@ fn prefer_hardware_rt(s: &mut BTreeMap<String, String>, card: impl FnOnce() -> b
 }
 
 /// [`prefer_hardware_rt`] on this process's environment, before the title starts: the one place
-/// both launchers go through (`darner play` and scripts\play-nvidia.ps1's `darner run`), and
+/// both launchers go through (`darner play` and scripts\build-darner.ps1's `darner run`), and
 /// before anything reads `DARNER_HW_RT` (the HLE module list, the translator).
 #[cfg(windows)]
 pub(crate) fn prefer_hardware_rt_env() {
@@ -2184,8 +2311,7 @@ fn check_shader_model() -> Result<()> {
         let yes = if can_ask() {
             print!("{}", tr("play.download_single"));
             let _ = std::io::stdout().flush();
-            let mut answer = String::new();
-            let _ = std::io::stdin().read_line(&mut answer);
+            let answer = answer(None).unwrap_or_default();
             !answer.trim().to_ascii_lowercase().starts_with('n')
         } else {
             true
@@ -2360,6 +2486,12 @@ fn relaunched() -> bool {
     std::env::var_os("DARNER_MENU_PLAY").is_some() || std::env::var_os("DARNER_RELAUNCHED_FROM").is_some()
 }
 
+/// The mark a completed preload leaves, there or not: the content mark (`by_content`) when the
+/// start's settings ask for one, else this exe's. `prepare` and `record_preload` both use it.
+fn done_mark(home: &Path, program: &Path, by_content: Option<PathBuf>) -> Option<PathBuf> {
+    by_content.or_else(|| mark_path(home, program))
+}
+
 /// The warmed mark for this exe's bytes, there or not.
 fn mark_path(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
@@ -2514,7 +2646,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
-    check_for_update();
     if let Some((ram, files)) = darner_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
     {
@@ -2530,6 +2661,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     #[cfg(windows)]
     offer_auto_detect(&home);
     let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // After the settings file is read: its `DARNER_UPDATE_CHECK=0` (and `--set`'s) count too.
+    let update_check = std::env::var(UPDATE_CHECK).ok();
+    check_for_update(update_check_off(&menu, &o.more, update_check.as_deref()));
     // Safe start: Shift held while starting leaves the saved picture choices out of this
     // start (the file is not changed), so a choice the PC cannot run (4K with hardware
     // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
@@ -2693,7 +2827,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // this exe's bytes: the pipelines are in the host library, which any build of the same translator reads.
     let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
     let warmup_mark = if restart || named_cache || !first_start { None } else { window_mark(&home, &program, by_content.as_deref()) };
-    let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
+    let preload_mark = (!restart).then(|| done_mark(&home, &program, by_content.clone())).flatten();
     if let Some(mark) = &warmup_mark
         && says_not_preloaded(mark, crate::preload_resume::on())
     {
@@ -2902,13 +3036,59 @@ pub(crate) fn hold_window() {
     if std::io::stdin().is_terminal() {
         print!("{}", tr("play.press_enter_to_close"));
         let _ = std::io::stdout().flush();
-        let _ = std::io::stdin().read_line(&mut String::new());
+        let _ = answer(None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A question given up on leaves its read waiting. The next question gets that read's
+    /// line and starts no read of its own. A line typed before a question is not its answer,
+    /// and the read that follows is told to drop what else was typed by then.
+    #[test]
+    fn a_question_given_up_on_does_not_take_the_next_answer() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let kept = Unanswered::new(None);
+        let (typed, console) = channel::<String>();
+        let first = answer_from(&kept, Some(Duration::from_millis(10)), move |typed_early| {
+            assert!(!typed_early);
+            console.recv().unwrap_or_default()
+        });
+        assert_eq!(first, None);
+        let typing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = typed.send("n\n".into());
+        });
+        let second = answer_from(&kept, None, |_| "a second read".into());
+        typing.join().unwrap();
+        assert_eq!(second.as_deref(), Some("n\n"));
+        assert!(kept.lock().unwrap().is_none());
+
+        let (late, unanswered) = channel();
+        late.send("typed too late\n".to_string()).unwrap();
+        *kept.lock().unwrap() = Some(unanswered);
+        let third = answer_from(&kept, None, |typed_early| String::from(if typed_early { "y\n" } else { "kept the rest" }));
+        assert_eq!(third.as_deref(), Some("y\n"));
+    }
+
+    #[test]
+    fn the_update_check_follows_the_settings_file_and_set() {
+        let off = |text, items: &[&str], environment| {
+            let more = items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+            update_check_off(&parse_menu(text), &more, environment)
+        };
+        assert!(!off("", &[], None));
+        assert!(off("", &[], Some("0")));
+        assert!(off("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=\r\n", &[], Some("0")));
+        assert!(!off("DARNER_UPDATE_CHECK=1\r\n", &[], Some("0")));
+        assert!(off("DARNER_UPDATE_CHECK=0\r\n", &[], Some("1")));
+        assert!(off("", &["VICTORY_UPDATE_CHECK=0"], None));
+        assert!(!off("DARNER_UPDATE_CHECK=0\r\n", &["DARNER_UPDATE_CHECK=1"], None));
+        assert!(off("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=0\r\n", &[], None));
+    }
 
     /// The ten newest logs are kept whatever name they were written under,
     /// and other files are left alone.
@@ -2977,7 +3157,7 @@ mod tests {
     /// its own table must not set any of them to something else (the menu and `-More` still can).
     #[test]
     fn the_powershell_launcher_sets_no_play_default_differently() {
-        let script = include_str!("../../../scripts/play-nvidia.ps1");
+        let script = include_str!("../../../scripts/build-darner.ps1");
         let table = &script[script.find("$settings = @{").unwrap()..];
         let table = &table[..table.find("\n}").unwrap()];
         for line in table.lines().filter(|l| !l.trim_start().starts_with('#')) {
@@ -2985,7 +3165,7 @@ mod tests {
                 let Some((name, value)) = part.split_once('=') else { continue };
                 let (name, value) = (name.trim(), value.trim().trim_matches('\''));
                 if let Some((_, ours)) = SETTINGS.iter().find(|(n, _)| *n == name) {
-                    assert_eq!(value, *ours, "scripts\\play-nvidia.ps1 sets {name}={value}, play mode {name}={ours}");
+                    assert_eq!(value, *ours, "scripts\\build-darner.ps1 sets {name}={value}, play mode {name}={ours}");
                 }
             }
         }
@@ -2993,11 +3173,11 @@ mod tests {
 
     #[test]
     fn an_older_settings_file_loses_its_engine_switches_once() {
-        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\n";
+        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\n";
         let (new, gone) = migrated(old).unwrap();
         assert_eq!(
             new,
-            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
+            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
         );
         assert_eq!(gone, ["DARNER_ALIAS_TARGETS=0", "DARNER_TEX_PARK=", "DARNER_RELAY=2"]);
         assert!(migrated(&new).is_none());
@@ -3007,8 +3187,12 @@ mod tests {
         let (again, more) = migrated("DARNER_MENU_SETTINGS_VERSION=1\r\nDARNER_THIN=1\r\nDARNER_MENU_RT=off\r\n").unwrap();
         assert_eq!((again.as_str(), more), ("DARNER_MENU_RT=off\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", vec!["DARNER_THIN=1".to_owned()]));
         // Nothing to take out: only the version is added.
-        let (plain, none) = migrated("DARNER_MENU_RES=1440\r\n").unwrap();
-        assert_eq!((plain.as_str(), none.len()), ("DARNER_MENU_RES=1440\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", 0));
+        let (plain, none) = migrated("DARNER_MENU_RES=1440\r\nDARNER_LOG=warn,darner_gpu::streamline=info\r\n").unwrap();
+        assert_eq!(
+            plain,
+            "DARNER_MENU_RES=1440\r\nDARNER_LOG=warn,darner_gpu::streamline=info\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
+        );
+        assert!(none.is_empty());
     }
 
     /// RAY TRACING goes to the card's ray tracing cores where it has them, unless the switch
@@ -3261,6 +3445,61 @@ mod tests {
         assert!(!says_not_preloaded(&mark, true), "finished record");
         assert!(says_not_preloaded(&mark, false), "switch off: as on main");
         assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
+    }
+
+    #[test]
+    fn a_preload_from_a_shell_writes_the_mark_the_next_start_waits_for() {
+        // `record_preload` writes `done_mark`, which `prepare` also takes its mark from: with
+        // DARNER_WARM_SHARED the content mark, without it the exe's. Either way the window's
+        // mark is there afterwards.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("darner.exe");
+        std::fs::write(&program, b"one build").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+
+        assert_eq!(done_mark(dir.path(), &program, Some(shared.clone())), Some(shared.clone()));
+        write_mark(&done_mark(dir.path(), &program, Some(shared.clone())).unwrap());
+        assert!(window_mark(dir.path(), &program, Some(&shared)).is_none(), "shared on");
+        assert!(window_mark(dir.path(), &program, None).is_some(), "its own mark is a separate one");
+
+        assert_eq!(done_mark(dir.path(), &program, None), mark_path(dir.path(), &program));
+        write_mark(&done_mark(dir.path(), &program, None).unwrap());
+        assert!(window_mark(dir.path(), &program, None).is_none(), "shared off");
+    }
+
+    #[test]
+    fn only_the_title_folder_is_the_whole_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = dir.path().join("game");
+        let sub = title.join("data");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(title.join(GAME), b"").unwrap();
+        let other = dir.path().join("configured");
+        std::fs::create_dir_all(&other).unwrap();
+
+        assert!(title_folder_in(&title, None), "the folder of the game's executable");
+        assert!(!title_folder_in(&sub, None), "a subfolder of it");
+        assert!(!title_folder_in(&title.join(GAME), None), "a file");
+        assert!(title_folder_in(&other, Some(&other)), "the configured game_dir");
+        assert!(title_folder_in(&other.join("."), Some(&other)), "the same folder written another way");
+        assert!(!title_folder_in(&other, Some(&title)), "another folder than the configured one");
+    }
+
+    #[test]
+    fn a_preload_mark_can_be_written_twice() {
+        // The preload window's `darner preload --all` records it, then the start that opened the
+        // window records it again: the second write keeps it.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = mark_path(dir.path(), &program).unwrap();
+        assert!(!mark.parent().unwrap().exists());
+
+        write_mark(&mark);
+        assert!(warmup_mark(dir.path(), &program).is_none());
+        write_mark(&mark);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
     }
 
     /// The default bindings are written where there is no file, and a file that is there is
@@ -3557,6 +3796,17 @@ DARNER_MENU_ULTRA=1
     }
 
     #[test]
+    fn the_aspect_ratio_is_a_series_x_choice() {
+        let run = |text: &str| settings(&options(), &parse_menu(text), Some(Path::new("sdk"))).0;
+        let x = run("DARNER_MENU_CONSOLE=series-x\r\nDARNER_ASPECT=21:9\r\n");
+        assert_eq!(x.get("DARNER_ASPECT").map(String::as_str), Some("21:9"));
+        // Left from Series X: not used on Series S (its UI pool is sized for 16:9).
+        let s = run("DARNER_MENU_CONSOLE=series-s\r\nDARNER_MENU_S_OUT=1440\r\nDARNER_ASPECT=21:9\r\n");
+        assert!(!s.contains_key("DARNER_ASPECT"));
+        assert!(SAFE_START_LEAVES_OUT.contains(&"DARNER_ASPECT"));
+    }
+
+    #[test]
     fn exact_programs_follow_ray_tracing() {
         let run = |text: &str, more: &[&str]| {
             let mut o = options();
@@ -3696,6 +3946,31 @@ DARNER_MENU_ULTRA=1
         assert!(!s.contains_key("DARNER_FSR_FRAMEGEN"));
         // DLSS frame generation itself is fine with DLAA
         assert_eq!(get("DARNER_FRAMEGEN"), Some("1"));
+    }
+
+    #[test]
+    fn the_saved_framegen_choice_takes_precedence_over_a_legacy_factor() {
+        let sdk = Some(Path::new("sdk"));
+        let mut opts = options();
+        opts.framegen_ready = true;
+        for (text, expected) in [
+            ("DARNER_MENU_FRAMEGEN=2\nDARNER_FRAMEGEN_X=4\n", "2"),
+            ("DARNER_MENU_FRAMEGEN=0\nDARNER_FRAMEGEN_X=4\n", "0"),
+            ("DARNER_FRAMEGEN_X=4\n", "4"),
+        ] {
+            let (settings, _) = settings(&opts, &parse_menu(text), sdk);
+            assert_eq!(settings["DARNER_FRAMEGEN_X"], expected);
+        }
+        let menu = parse_menu("DARNER_MENU_FRAMEGEN=2\nDARNER_FRAMEGEN_X=4\n");
+        for key in ["DARNER_FRAMEGEN_X", "VICTORY_FRAMEGEN_X"] {
+            opts.more = vec![format!("{key}=5")];
+            let (settings, _) = settings(&opts, &menu, sdk);
+            assert_eq!(settings["DARNER_FRAMEGEN_X"], "5");
+        }
+        opts.more.clear();
+        opts.fg_type = "fsr4".to_owned();
+        let (settings, _) = settings(&opts, &menu, None);
+        assert_eq!(settings["DARNER_FRAMEGEN_X"], "2");
     }
 
     /// A blanked DARNER_THIN does not turn DLSS frame generation off: it needs the line.
@@ -4121,6 +4396,7 @@ DARNER_MENU_S_RES=360
         let _ = std::fs::remove_dir_all(&dir);
         // The switch is the player's own line for the settings-version question; the picks never are.
         assert!(players_own(AUTO_SWITCHES));
+        assert!(players_own("DARNER_NO_VIGNETTE") && players_own("DARNER_NO_LENS_FLARE"));
         assert!(!players_own("DARNER_PIPELINE_WORKERS") && !players_own("DARNER_TEXTURE_ROOM_PERCENT"));
     }
 
