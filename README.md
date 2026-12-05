@@ -32,7 +32,7 @@ early development: one game runs so far, and compatibility with others varies.
 >
 > 1. **The play log**, in `%LOCALAPPDATA%\darner\logs\`: the newest
 >    `darner-play-<date>-<time>-<number>.log` (from `darner.exe`) or
->    `darner-nvidia-<date>-<time>.log` (from the script launcher). The window
+>    `darner-nvidia-<date>-<time>-<pid>.log` (from the script launcher). The window
 >    shows its path at the start, on the line `Log: ...`.
 > 2. **The crash log**: `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log`, and,
 >    if there is one from that run, the newest `darner-<date>-<time>-<number>.crash.log`

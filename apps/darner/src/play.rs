@@ -1653,7 +1653,7 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 }
 
 /// The start of the built-in launcher's log names (scripts\build-darner.ps1's
-/// are `darner-nvidia-<date>-<time>.log`, kept apart from these).
+/// are `darner-nvidia-<date>-<time>-<pid>.log`, kept apart from these).
 const LOG_PREFIX: &str = "darner-play-";
 
 /// The stamp of a log name of ours, or of one from before: `play-` until
