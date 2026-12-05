@@ -1505,48 +1505,69 @@ pub fn is_pause_menu_open() -> bool {
 /// a pause menu, map, frontend UI, modal UI, or startup screen before a
 /// local player exists.
 pub fn is_menu_or_paused() -> bool {
-    if darner_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) || is_map_active() {
-        return true;
+    menu_or_paused_cause().is_some()
+}
+
+/// The first check that makes `is_menu_or_paused` true, in the order it tests them, or `None`.
+///
+/// #189: in play, with the window focused, the capture was released for 5.17 s while the player
+/// aimed and pressed Y to rob a store, and the log could only say `in_menu=true`. The name says
+/// which of these the title raised (`f1_menu`, `map`, `frontend`, `user_pause`, `menu_pause`,
+/// `sys_pause`, `no_local_player`, `hud_pause_menu`, `hud_shop_menu`, `extra_pause`, `modal`).
+pub fn menu_or_paused_cause() -> Option<&'static str> {
+    if darner_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+        return Some("f1_menu");
+    }
+    if is_map_active() {
+        return Some("map");
     }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
-        return false;
+        return None;
     }
     // SAFETY: `BASE` is non-zero only after matching `game_scarlett_master.exe`
     // 1.0.2.1's prologue; all RVAs lie within its mapped `.data` section.
     unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-        {
-            return true;
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0 {
+            return Some("frontend");
+        }
+        if *((base + USER_PAUSE) as *const u8) != 0 {
+            return Some("user_pause");
+        }
+        if *((base + MENU_PAUSE) as *const u8) != 0 {
+            return Some("menu_pause");
+        }
+        if *((base + SYS_PAUSE) as *const u8) != 0 {
+            return Some("sys_pause");
+        }
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return Some("no_local_player");
         }
         let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
         if ptr_ok(mgr) {
             let entries = ((mgr + 0x20) as *const u64).read_unaligned();
             let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
             if (1..=4096).contains(&count) && ptr_ok(entries) {
-                if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                    || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-                {
-                    return true;
+                if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) {
+                    return Some("hud_pause_menu");
+                }
+                if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
+                    return Some("hud_shop_menu");
                 }
                 if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
-                    return false;
+                    return None;
                 }
             }
         }
         if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
-            return true;
+            return Some("extra_pause");
         }
         let modal_mgr = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
         if ptr_ok(modal_mgr) && ((modal_mgr + 0x14) as *const u32).read_unaligned() != 0 {
-            return true;
+            return Some("modal");
         }
     }
-    false
+    None
 }
 
 /// Resolves an entity's ECS component pointer from a `(stride, map, pools)` table.
