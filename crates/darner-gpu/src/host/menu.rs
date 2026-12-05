@@ -1546,7 +1546,7 @@ fn setting_value<'a>(item: &Item, value: &'a str) -> (&'a str, &'a str) {
 /// can keep the smaller output at startup, so the preview is conditional.
 fn large_series_s_resolution(
     scene: &str, picture: &str, dlss: &str, pc_fsr: bool, streamline_configured: bool,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     let output = match picture {
         "1440" => [2560, 1440],
         "4k" => [3840, 2160],
@@ -1555,18 +1555,20 @@ fn large_series_s_resolution(
     let (_, mut mode) = *S_MODES.iter().find(|(size, _)| *size == scene)?;
     if matches!(dlss, "" | "off") {
         if !pc_fsr {
-            return Some(tr("menu.option.series_s_resolution.720").to_owned());
+            return Some((tr("menu.option.series_s_resolution.720").to_owned(), None));
         }
         mode = "quality";
     }
     let item = ITEMS.iter().find(|i| i.var == DLSS)?;
     let choice = shown_value(item, mode);
     if pc_fsr || !streamline_configured {
-        return Some(choice);
+        return Some((choice, None));
     }
     let target = crate::streamline::Mode::from_name(mode)?.for_series_s_output(output);
     let [width, height] = target.render_size(output);
-    Some(format!("{choice} ({width}X{height})"))
+    let effective = shown_value(item, target.name());
+    let detail = darner_core::i18n::format("menu.look.selected_dlss", &[&choice]);
+    Some((format!("{effective} ({width}X{height})"), Some(detail)))
 }
 
 /// [`setting_value`]'s shown text, owned, with an unknown value in capitals (the menu's own
@@ -1891,7 +1893,7 @@ enum Row {
     /// A setting: its name, the value shown in `colour`, and its mark (`*`: changed, `LIVE`:
     /// applies at once). `var` names it; an on/off one is drawn as a switch (`toggle`), the
     /// others with their place among the values (`place`, from 1) and arrows.
-    Setting { label: &'static str, value: String, colour: Rgb, mark: &'static str, var: &'static str, toggle: Option<bool>, place: Option<(usize, usize)> },
+    Setting { label: &'static str, value: String, detail: Option<String>, colour: Rgb, mark: &'static str, var: &'static str, toggle: Option<bool>, place: Option<(usize, usize)> },
     /// A key binding: its name and its keys.
     Bind { label: &'static str, value: String },
     /// A line that does something when picked (an action, a save to import, the way back);
@@ -2335,7 +2337,13 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
         c.text_mid(left, top + lh / 2, &said, body, colour, false);
         top += lh + px(4.0);
     }
-    if let Some(now) = now {
+    if let Some(Row::Setting { detail: Some(detail), .. }) = picked {
+        for line in wrapped(&mut c, &nice(detail), body, right - left) {
+            let lh = c.text_size(&line, body).1;
+            c.text_mid(left, top + lh / 2, &line, body, theme::CYAN, false);
+            top += lh + px(2.0);
+        }
+    } else if let Some(now) = now {
         // "Now: X"; no space after a full-width colon ("当前：X").
         let label = sentence("menu.look.now");
         let space = if label.ends_with('\u{ff1a}') { "" } else { " " };
@@ -2738,14 +2746,14 @@ impl Menu {
                     let value = &self.values[row];
                     let pick = self.preset_pick.as_ref().filter(|_| item.var == PRESET);
                     let (label, _) = setting_value(item, value);
-                    let mut shown = match pick {
-                        Some(pick) => darner_core::i18n::format("menu.preset.press_enter", &[&shown_value(item, pick)]),
+                    let (mut shown, detail) = match pick {
+                        Some(pick) => (darner_core::i18n::format("menu.preset.press_enter", &[&shown_value(item, pick)]), None),
                         None if item.var == S_RES => large_series_s_resolution(
                             value, self.value(S_OUT), self.value(DLSS),
                             self.value("DARNER_MENU_FG_TYPE") == "fsr4", streamline_configured,
                         )
-                        .unwrap_or_else(|| shown_value(item, value)),
-                        None => shown_value(item, value),
+                        .unwrap_or_else(|| (shown_value(item, value), None)),
+                        None => (shown_value(item, value), None),
                     };
                     if item.var == RT {
                         // Keep the editable choice for the next start. The launcher can
@@ -2763,7 +2771,7 @@ impl Menu {
                     // An on/off setting is a switch: two values, one of them ON or SHOWN.
                     let on_off = listed.len() == 2 && listed.iter().all(|(_, s)| ON_OFF.contains(s));
                     let toggle = (on_off && pick.is_none()).then_some(matches!(label, "menu.value.on" | "menu.value.shown"));
-                    Row::Setting { label: item.label, colour: value_colour(item.var, label), value: shown, mark, var: item.var, toggle, place }
+                    Row::Setting { label: item.label, colour: value_colour(item.var, label), value: shown, detail, mark, var: item.var, toggle, place }
                 } else {
                     let action = row - ITEMS.len();
                     Row::Line { text: menu_text(ACTIONS[action]).to_owned(), colour: action_colour(action, row == self.at), strong: true, action: true }
@@ -5105,12 +5113,14 @@ mod tests {
         menu.values[at(CONSOLE)] = "series-s".into();
         for (picture, size, mode, provider, sdk, expected) in [
             ("", "540", "performance", "auto", true, "960X540"),
-            ("1440", "720", "quality", "auto", true, "QUALITY (1280X720)"),
-            ("1440", "626", "balanced", "auto", true, "BALANCED (1280X720)"),
+            ("1440", "720", "quality", "auto", true, "PERFORMANCE (1280X720)"),
+            ("1440", "626", "balanced", "auto", true, "PERFORMANCE (1280X720)"),
             ("1440", "540", "performance", "auto", true, "PERFORMANCE (1280X720)"),
             ("1440", "360", "ultraperformance", "auto", true, "ULTRA PERFORMANCE (853X480)"),
             ("4k", "360", "ultraperformance", "auto", true, "ULTRA PERFORMANCE (1280X720)"),
-            ("4k", "720", "quality", "auto", true, "QUALITY (1280X720)"),
+            ("4k", "720", "quality", "auto", true, "ULTRA PERFORMANCE (1280X720)"),
+            ("4k", "626", "balanced", "auto", true, "ULTRA PERFORMANCE (1280X720)"),
+            ("4k", "540", "performance", "auto", true, "ULTRA PERFORMANCE (1280X720)"),
             ("4k", "720", "off", "auto", true, "1280X720 (THE GAME)"),
             ("4k", "360", "ultraperformance", "auto", false, "ULTRA PERFORMANCE"),
             ("4k", "540", "performance", "fsr4", true, "PERFORMANCE"),
@@ -5121,12 +5131,46 @@ mod tests {
                 menu.values[at(var)] = value.into();
             }
             let view = menu.view_with(sdk, || crate::hwrt::Mode::Off);
-            let resolution = view.rows.iter().find_map(|r| match r {
-                Row::Setting { var, value, .. } if *var == S_RES => Some(value.as_str()),
-                _ => None,
-            });
-            assert_eq!(resolution, Some(expected), "{picture} / {size} / {provider} / {sdk}");
+            let Some(Row::Setting { var: S_RES, value, detail, .. }) = view.picked.and_then(|i| view.rows.get(i)) else {
+                panic!("the selected row must be the Series S resolution");
+            };
+            assert_eq!(value, expected, "{picture} / {size} / {provider} / {sdk}");
+            if !matches!(picture, "1440" | "4k") || !sdk || provider == "fsr4" || mode == "off" || size == "custom" {
+                assert_eq!(detail, &None);
+            }
+            assert_eq!(menu.value(DLSS), mode);
             assert_eq!(menu.value(S_RES), size);
+        }
+    }
+
+    #[test]
+    fn changing_series_s_resolution_can_keep_the_same_dlss_target() {
+        let mut menu = settings_test_menu();
+        let at = |var| ITEMS.iter().position(|item| item.var == var).unwrap();
+        let resolution = at(S_RES);
+        let dlss = at(DLSS);
+        for (var, value) in [(CONSOLE, "series-s"), (S_OUT, "4k"), (S_RES, "720"), (DLSS, "quality")] {
+            menu.values[at(var)] = value.into();
+        }
+        for (saved, detail) in [
+            ("quality", "SELECTED DLSS MODE: QUALITY"),
+            ("balanced", "SELECTED DLSS MODE: BALANCED"),
+            ("performance", "SELECTED DLSS MODE: PERFORMANCE"),
+            ("ultraperformance", "SELECTED DLSS MODE: ULTRA PERFORMANCE"),
+        ] {
+            menu.at = resolution;
+            let view = menu.view_with(true, || crate::hwrt::Mode::Off);
+            assert!(matches!(view.picked.and_then(|i| view.rows.get(i)),
+                Some(Row::Setting { var: S_RES, value, detail: Some(picked), .. })
+                    if value == "ULTRA PERFORMANCE (1280X720)" && picked == detail));
+            menu.at = dlss;
+            let view = menu.view_with(true, || crate::hwrt::Mode::Off);
+            assert!(matches!(view.picked.and_then(|i| view.rows.get(i)),
+                Some(Row::Setting { var: DLSS, value, detail: None, .. })
+                    if value == &shown_value(&ITEMS[dlss], saved)));
+            assert!(view.rows.iter().any(|row| matches!(row,
+                Row::Setting { var: S_RES, value, .. } if value == "ULTRA PERFORMANCE (1280X720)")));
+            menu.change(resolution, 1);
         }
     }
 
@@ -6006,6 +6050,7 @@ mod tests {
                     .map(|(at, (_, shown))| Row::Setting {
                         label: item.label,
                         value: menu_text(shown).to_owned(),
+                        detail: None,
                         colour: theme::TEXT,
                         mark: if item.var == PAGE { "" } else { "menu.mark.changed_live" },
                         var: item.var,
