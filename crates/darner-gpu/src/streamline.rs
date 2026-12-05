@@ -3173,6 +3173,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
 
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut snapshot = None;
+    let mut submitted_tag_code = None;
     let on = if fg_active {
         // Where the interface is no plane of its own (Series X): the copy of
         // this texture taken in front of the title's interface composite.
@@ -3230,6 +3231,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // SAFETY: tags of live textures in the states they are in at the
             // present (the line of submissions sends the present after them).
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            submitted_tag_code = Some(code);
             if code != 0 {
                 once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
             }
@@ -3286,7 +3288,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     let mut calls = calls();
     let wanted = if fg_active { framegen_wanted() } else { 0 };
-    let on = on && wanted != 0 && !crate::frame::pause_idle_active();
+    let pause_idle_veto = (on && wanted != 0).then(crate::frame::pause_idle_active);
+    let on = pause_idle_veto == Some(false);
     let desired_reflex = effective_reflex_mode(fg_active && on, asked_reflex_mode());
     if desired_reflex.as_sl() != calls.reflex_mode {
         sync_reflex(functions, &mut calls, desired_reflex);
@@ -3330,6 +3333,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 times = if on { generated + 1 } else { 0 },
                 code,
                 result = abi::result_name(code),
+                requested_multiplier = wanted,
+                video,
+                submitted_tag_code,
+                pause_idle_veto,
                 "DLSS Frame Generation switched"
             );
             // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
