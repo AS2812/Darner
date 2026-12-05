@@ -231,7 +231,7 @@ function Show-Compare([string[]]$dirs) {
         ('| ' + $r.label + ' | ' + $setup + ' | ' + $r.lines + ' | ' + $cells + ' | ' + (Format-Number $r.p99_ms) + ' | ' +
             (Format-Number $r.low1_fps) + ' | ' + (Format-Number $r.low01_fps) + ' | ' + (Format-Number $r.load.gpu_pct) + ' | ' +
             (Format-Number $r.load.vram_mb) + ' (' + (Format-Number $r.load.vram_peak_mb) + ') | ' +
-            $r.untranslated + ' | ' + $r.refused + ' | ' + $r.crashes + ' |')
+            $r.untranslated + ' | ' + $r.refused + ' | ' + (Format-Number $r.crashes) + ' |')
     }
     ''
     'Medians of the 5-second frame lines in each run''s window; the ms columns are per frame; fps are frames the title renders.'
@@ -411,6 +411,40 @@ function Get-Median([double[]]$values) {
     $mid = [int][math]::Floor($sorted.Count / 2)
     if ($sorted.Count % 2) { return $sorted[$mid] }
     return ($sorted[$mid - 1] + $sorted[$mid]) / 2
+}
+
+# The seed may already hold crashes from another run, even one with the same PID.
+# The play log's name gives the UTC start and PID; each crash record gives its UTC time and PID.
+function Get-RunCrashCount([string]$dir, [long]$observedUntil) {
+    $data = Join-Path $dir 'data'
+    if (-not (Test-Path -LiteralPath $data -PathType Container)) { return 0 }
+    $folders = @($data) + @(Get-ChildItem -LiteralPath $data -Directory |
+        Where-Object { $_.Name -match '^[0-9a-f]{8}$' } | ForEach-Object { $_.FullName })
+    $starts = @{}
+    $output = Join-Path $dir 'darner.out.txt'
+    if (Test-Path -LiteralPath $output -PathType Leaf) {
+        foreach ($line in Get-Content -LiteralPath $output) {
+            if ($line -match '^Log: (?:.*[\\/])?(?:darner-play|victory-nvidia-play|play)-(\d{8}-\d{6})-(\d+)\.log\s*$') {
+                $started = [DateTimeOffset]::MinValue
+                if ([DateTimeOffset]::TryParseExact($Matches[1], 'yyyyMMdd-HHmmss', $invariant,
+                    [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$started)) {
+                    $starts[$Matches[2]] = $started.ToUnixTimeSeconds()
+                }
+            }
+        }
+    }
+    $count = 0
+    foreach ($folder in $folders) {
+        $file = Join-Path $folder 'crashes.log'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        foreach ($line in Get-Content -LiteralPath $file) {
+            if ($line -notmatch '^unix time (\d+), process (\d+)\s*$') { continue }
+            if (-not $starts.Count) { return $null }
+            $time = [long]$Matches[1]
+            if ($starts.ContainsKey($Matches[2]) -and $time -ge $starts[$Matches[2]] -and $time -le $observedUntil) { $count++ }
+        }
+    }
+    return $count
 }
 
 # Reads a run folder's log and writes summary.json and summary.md.
@@ -651,7 +685,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             ms = $ms; ms_p25 = Get-Percentile $bandMs 0.25; ms_p75 = Get-Percentile $bandMs 0.75
         }
     }
-    $crashes = Join-Path $dir 'data\crashes.log'
+    $crashes = Get-RunCrashCount $dir $facts.crash_cutoff_unix
+    if ($null -eq $crashes) { $notes.Add('crash records found, but the play log name for this run is unknown') }
+    if ($crashes -and $facts.crash_cutoff_from_file) { $notes.Add('old run: crash attribution uses the saved summary file time as its upper bound') }
     $summary = [ordered]@{
         label           = $facts.label
         switches        = $facts.switches
@@ -681,7 +717,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         load            = $load
         untranslated    = $untranslated.Count
         refused         = $refused.Count
-        crashes         = if (Test-Path -LiteralPath $crashes) { @(Get-Content -LiteralPath $crashes).Count } else { 0 }
+        crashes         = $crashes
+        crash_cutoff_unix = $facts.crash_cutoff_unix
+        crash_cutoff_from_file = $facts.crash_cutoff_from_file
         notes           = $notes
     }
     $summary | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir 'summary.json')
@@ -702,7 +740,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     }
     $md.Add('- world after ' + $summary.world_after_s + ' s; window ' + $summary.window + ': ' + $window.Count + ' frame lines')
     $md.Add('- shaders not translated: ' + $untranslated.Count + '; host pipelines refused: ' + $refused.Count +
-        '; crashes.log lines: ' + $summary.crashes + '; exit: ' + $facts.exit + '; peak private memory: ' + $facts.peak_private_gb + ' GB')
+        '; crash records: ' + (Format-Number $summary.crashes) + '; exit: ' + $facts.exit + '; peak private memory: ' + $facts.peak_private_gb + ' GB')
     $md.Add('')
     $md.Add('| | ' + $heads + ' |')
     $md.Add('|---|' + ('---|' * $metrics.Count))
@@ -779,12 +817,19 @@ if ($Compare) {
 }
 
 if ($From) {
-    $old = Get-Content -Raw -LiteralPath (Join-Path $From 'summary.json') | ConvertFrom-Json
+    $oldSummary = Get-Item -LiteralPath (Join-Path $From 'summary.json')
+    $old = Get-Content -Raw -LiteralPath $oldSummary.FullName | ConvertFrom-Json
     $switchTable = @{}
     if ($old.switches) { $old.switches.PSObject.Properties | ForEach-Object { $switchTable[$_.Name] = $_.Value } }
     $facts = @{
         label = $old.label; switches = $switchTable; commit = $old.commit; gpu = $old.gpu; driver = $old.driver
         exit = $old.exit; peak_private_gb = $old.peak_private_gb; config = $old.config; effective = $old.effective
+        crash_cutoff_unix = $old.crash_cutoff_unix; crash_cutoff_from_file = $old.crash_cutoff_from_file
+    }
+    if ($null -eq $facts.crash_cutoff_unix) {
+        # Older runs recorded no process-exit time. Keep this upper bound stable across later -From calls.
+        $facts.crash_cutoff_unix = ([DateTimeOffset]$oldSummary.LastWriteTimeUtc).ToUnixTimeSeconds()
+        $facts.crash_cutoff_from_file = $true
     }
     if (-not (Write-Summary $From $facts)) { exit 1 }
     return
@@ -1224,6 +1269,7 @@ try {
     }
 }
 
+$crashCutoff = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 # What `play` finally used: the header of its own log file (named on its console, `Log: <file>`).
 $effective = [ordered]@{}
 try {
@@ -1258,6 +1304,8 @@ $facts = @{
     gpu             = ($cards | Select-Object -ExpandProperty Name) -join '; '
     driver          = ($cards | Select-Object -ExpandProperty DriverVersion) -join '; '
     exit            = $exit
+    crash_cutoff_unix = $crashCutoff
+    crash_cutoff_from_file = $false
     peak_private_gb = [math]::Round($peak / 1GB, 1)
     config          = $config
     effective       = $effective
