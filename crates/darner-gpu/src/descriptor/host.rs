@@ -6194,6 +6194,9 @@ impl HostHeap {
             return None;
         }
         let fast = fast_list_views();
+        // The staging cache is shared across destination heaps. Use the
+        // process-wide setting. A view can be reused by a different destination.
+        let stage_raw_twins = raw_twins();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -6308,9 +6311,11 @@ impl HostHeap {
                             }
                             let at = made.at;
                             let slot_main = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + at as usize * views_step };
-                            let slot_twin = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + (at + 1) as usize * views_step };
+                            let slot_twin = stage_raw_twins.then(|| D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: views_start + (at + 1) as usize * views_step,
+                            });
                             let mut bias = 0;
-                            let Some(kept) = make_twinned(&made.view, slot_main, Some(slot_twin), Some(&mut bias)) else {
+                            let Some(kept) = make_twinned(&made.view, slot_main, slot_twin, Some(&mut bias)) else {
                                 views.made.remove(&words);
                                 return None;
                             };
@@ -6337,9 +6342,10 @@ impl HostHeap {
             {
                 return None;
             }
-            let twin = twinned(&view);
+            let twin_slot = stage_raw_twins.then(|| views.slot(at + 1));
+            let twin = twin_slot.is_some() && twinned(&view);
             let mut bias = 0;
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), Some(&mut bias))?;
+            let kept = make_twinned(&view, views.slot(at), twin_slot, Some(&mut bias))?;
             let stride_word = view_stride_word(&view) | (bias << darner_shader::emit::VIEW_START_SHIFT);
             let texture = is_texture_view(&view);
             let buf_copy = if fast && !texture && matches!(view, View::Placed(..)) && placed_texture(&view).is_none() {
