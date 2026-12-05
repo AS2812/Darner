@@ -204,12 +204,12 @@ pub(crate) fn soft_wanted(lines: Lines, free: u64, working_set: u64, armed: bool
 
 /// `soft`: whether a new list of ranges is made now. `gone_through`: the
 /// last list has no range left; `took`: something was taken out of it;
-/// `age_ms`: since it was made. A list is made again when it is `list_ms`
-/// old; sooner, `least_ms` after it was made, only when it is gone through
-/// and gave something. A list with nothing to take (no range, or only ranges
-/// of classes that are shut or left alone) is gone through in the frame
-/// after it was made, and the walk of the address space that makes the next
-/// one asks about every region (`VirtualQuery`, 240,000 of them in play),
+/// `age_ms`: since it was made, `None` before the first list (made at once).
+/// A list is made again when it is `list_ms` old; sooner, `least_ms` after it
+/// was made, only when it is gone through and gave something. A list with
+/// nothing to take (no range, or only ranges of classes that are shut or left
+/// alone) is gone through in the frame after it was made, and the walk of the
+/// address space that makes the next one asks about every region (`VirtualQuery`, 240,000 of them in play),
 /// each question under the address space's lock: half a second a walk.
 ///
 /// Before, a list gone through was made again at once, so the walks followed
@@ -218,8 +218,8 @@ pub(crate) fn soft_wanted(lines: Lines, free: u64, working_set: u64, armed: bool
 /// in 600 frames (43 s) with 0 MB taken out in every class. With a walk
 /// every `least_ms` (5 s) whatever the list gave, the same run spent 4,791 ms
 /// in 600 frames, still for 0 MB.
-pub(crate) fn list_due(gone_through: bool, took: bool, age_ms: u64, list_ms: u64, least_ms: u64) -> bool {
-    age_ms >= list_ms || (gone_through && took && age_ms >= least_ms)
+pub(crate) fn list_due(gone_through: bool, took: bool, age_ms: Option<u64>, list_ms: u64, least_ms: u64) -> bool {
+    age_ms.is_none_or(|age| age >= list_ms || (gone_through && took && age >= least_ms))
 }
 
 /// The classes of `soft`, in the order they are taken.
@@ -614,7 +614,8 @@ mod soft {
     struct State {
         list: Vec<Range>,
         at: usize,
-        made_at: u64,
+        /// When the list was made (`crate::host::coarse_ms`); `None` before the first.
+        made_at: Option<u64>,
         past: std::collections::HashMap<(usize, u8), Past>,
         title_from: usize,
         /// Bytes taken out of this list's ranges so far.
@@ -626,7 +627,7 @@ mod soft {
         let mut state = State {
             list: Vec::new(),
             at: 0,
-            made_at: 0,
+            made_at: None,
             past: std::collections::HashMap::new(),
             title_from: 0,
             took: 0,
@@ -666,10 +667,11 @@ mod soft {
         let began = std::time::Instant::now();
         let now = crate::host::coarse_ms();
         let gone_through = state.at >= state.list.len();
-        if list_due(gone_through, state.took > 0, now.saturating_sub(state.made_at), LIST_MS, LIST_LEAST_MS) {
+        let age = state.made_at.map(|made| now.saturating_sub(made));
+        if list_due(gone_through, state.took > 0, age, LIST_MS, LIST_LEAST_MS) {
             close_round(state);
             make_list(state);
-            state.made_at = now;
+            state.made_at = Some(now);
             // The list's walk is this frame's work.
             return;
         }
@@ -913,20 +915,22 @@ mod tests {
     fn a_list_gone_through_is_not_made_again_at_once() {
         // A list gone through that gave something: the next walk waits for
         // the least time, not for the next frame.
-        assert!(!list_due(true, true, 0, 60_000, 5_000));
-        assert!(!list_due(true, true, 4_999, 60_000, 5_000));
-        assert!(list_due(true, true, 5_000, 60_000, 5_000));
+        assert!(!list_due(true, true, Some(0), 60_000, 5_000));
+        assert!(!list_due(true, true, Some(4_999), 60_000, 5_000));
+        assert!(list_due(true, true, Some(5_000), 60_000, 5_000));
         // One that gave nothing is gone through in the frame after it was
         // made: the next walk waits until it is old.
-        assert!(!list_due(true, false, 5_000, 60_000, 5_000));
-        assert!(!list_due(true, false, 59_999, 60_000, 5_000));
-        assert!(list_due(true, false, 60_000, 60_000, 5_000));
+        assert!(!list_due(true, false, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(true, false, Some(59_999), 60_000, 5_000));
+        assert!(list_due(true, false, Some(60_000), 60_000, 5_000));
         // A list with ranges left is gone on with until it is old.
-        assert!(!list_due(false, true, 5_000, 60_000, 5_000));
-        assert!(!list_due(false, true, 59_999, 60_000, 5_000));
-        assert!(list_due(false, true, 60_000, 60_000, 5_000));
-        // The first list: none was made yet, so its age is the clock's.
-        assert!(list_due(true, false, u64::MAX, 60_000, 5_000));
+        assert!(!list_due(false, true, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(false, true, Some(59_999), 60_000, 5_000));
+        assert!(list_due(false, true, Some(60_000), 60_000, 5_000));
+        // The first list is made at once, at any time of the clock (none
+        // was made yet, so there is nothing to wait for).
+        assert!(list_due(true, false, None, 60_000, 5_000));
+        assert!(list_due(false, false, None, 60_000, 5_000));
     }
 
     #[test]
