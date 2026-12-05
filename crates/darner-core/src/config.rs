@@ -111,10 +111,10 @@ impl Config {
         };
         let cache_dir = env_path("DARNER_CACHE_DIR")
             .or_else(|| file_path(file.cache_dir))
-            .map_or_else(|| default_dir("cache"), Ok)?;
+            .map_or_else(|| default_dir("cache", &env), Ok)?;
         let data_dir = env_path("DARNER_DATA_DIR")
             .or_else(|| file_path(file.data_dir))
-            .map_or_else(|| default_dir("data"), Ok)?;
+            .map_or_else(|| default_dir("data", &env), Ok)?;
         let directory = file_path(file.physical_pages_dir);
         let physical_pages_dir = match env("DARNER_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
             Some(v) if v == "1" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
@@ -166,6 +166,16 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+
+    /// Every path this configuration resolves, for policy validation (`darner config`).
+    pub fn configured_paths(&self) -> impl Iterator<Item = &Path> {
+        self.game_dir
+            .iter()
+            .chain(&self.physical_pages_dir)
+            .chain(&self.test_titles)
+            .map(PathBuf::as_path)
+            .chain([self.cache_dir.as_path(), self.data_dir.as_path()])
+    }
 }
 
 /// The config file explicitly named by the environment, if any. An empty
@@ -190,7 +200,11 @@ fn checked_dir(dir: PathBuf) -> Result<PathBuf> {
 /// downloads) when `DARNER_HOME` names one: for a full C: drive, e.g.
 /// `setx DARNER_HOME D:\darner`. Else `%LOCALAPPDATA%\darner`.
 pub fn home_override() -> Option<PathBuf> {
-    std::env::var_os("DARNER_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+    home_override_from(|k| std::env::var_os(k))
+}
+
+fn home_override_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env("DARNER_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// Whether `dir` can be made (or is there) and written in.
@@ -234,14 +248,18 @@ pub unsafe fn home_fallback() -> Option<PathBuf> {
 
 /// `%LOCALAPPDATA%/darner/<name>` (elsewhere the XDG or home cache), or
 /// `DARNER_HOME/<name>`.
-fn default_dir(name: &str) -> Result<PathBuf> {
-    if let Some(home) = home_override() {
+fn default_dir(
+    name: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    if let Some(home) = home_override_from(&env) {
         return Ok(home.join(name));
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+    let non_empty = |k| env(k).filter(|v| !v.is_empty());
+    let base = non_empty("LOCALAPPDATA")
+        .or_else(|| non_empty("XDG_CACHE_HOME"))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set DARNER_CACHE_DIR and DARNER_DATA_DIR")?;
     Ok(base.join("darner").join(name))
 }
@@ -379,10 +397,10 @@ mod tests {
     fn page_files_are_opt_in_and_respect_the_override() {
         let resolve = |text: &str, switch: Option<&str>| {
             let file: FileConfig = toml::from_str(text).unwrap();
-            Config::resolve(file.paths, None, |key| {
-                (key == "DARNER_FILE_BACKED_PAGES")
-                    .then(|| switch.map(OsString::from))
-                    .flatten()
+            Config::resolve(file.paths, None, |key| match key {
+                "DARNER_FILE_BACKED_PAGES" => switch.map(OsString::from),
+                "DARNER_HOME" => Some(OsString::from("home")),
+                _ => None,
             })
             .unwrap()
             .physical_pages_dir
@@ -428,7 +446,11 @@ mod tests {
             cache_dir: Some("cache-from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "DARNER_GAME_DIR").then(|| OsString::from("from-env"));
+        let env = |k: &str| match k {
+            "DARNER_GAME_DIR" => Some(OsString::from("from-env")),
+            "DARNER_HOME" => Some(OsString::from("home")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
@@ -440,7 +462,11 @@ mod tests {
             game_dir: Some("from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "DARNER_GAME_DIR").then(OsString::new);
+        let env = |k: &str| match k {
+            "DARNER_GAME_DIR" => Some(OsString::new()),
+            "DARNER_HOME" => Some(OsString::from("home")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
     }
@@ -451,7 +477,11 @@ mod tests {
             test_titles: vec!["from-file".into()],
             ..Default::default()
         };
-        let env = |k: &str| (k == "DARNER_TEST_TITLES").then(OsString::new);
+        let env = |k: &str| match k {
+            "DARNER_TEST_TITLES" => Some(OsString::new()),
+            "DARNER_HOME" => Some(OsString::from("home")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
     }
@@ -460,11 +490,106 @@ mod tests {
     fn test_titles_env_splits_paths() {
         let value = std::env::join_paths(["first", "second"]).unwrap();
         let file = FilePaths::default();
-        let env = |k: &str| (k == "DARNER_TEST_TITLES").then(|| value.clone());
+        let env = |k: &str| match k {
+            "DARNER_TEST_TITLES" => Some(value.clone()),
+            "DARNER_HOME" => Some(OsString::from("home")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(
             cfg.test_titles,
             vec![PathBuf::from("first"), PathBuf::from("second")]
+        );
+    }
+
+    #[test]
+    fn darner_home_sets_default_cache_and_data_below_file_and_dir_overrides() {
+        let base_only = Config::resolve(FilePaths::default(), None, |k| match k {
+            "LOCALAPPDATA" => Some(OsString::from("appdata")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(base_only.cache_dir, Path::new("appdata/darner/cache"));
+        assert_eq!(base_only.data_dir, Path::new("appdata/darner/data"));
+
+        let with_home = Config::resolve(FilePaths::default(), None, |k| match k {
+            "DARNER_HOME" => Some(OsString::from("d-home")),
+            "LOCALAPPDATA" => Some(OsString::from("appdata")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(with_home.cache_dir, Path::new("d-home/cache"));
+        assert_eq!(with_home.data_dir, Path::new("d-home/data"));
+
+        let file_wins = Config::resolve(
+            FilePaths {
+                cache_dir: Some("toml-cache".into()),
+                data_dir: Some("toml-data".into()),
+                ..Default::default()
+            },
+            None,
+            |k| (k == "DARNER_HOME").then(|| OsString::from("d-home")),
+        )
+        .unwrap();
+        assert_eq!(file_wins.cache_dir, Path::new("toml-cache"));
+        assert_eq!(file_wins.data_dir, Path::new("toml-data"));
+
+        let env_wins = Config::resolve(
+            FilePaths {
+                cache_dir: Some("toml-cache".into()),
+                data_dir: Some("toml-data".into()),
+                ..Default::default()
+            },
+            None,
+            |k| match k {
+                "DARNER_HOME" => Some(OsString::from("d-home")),
+                "DARNER_CACHE_DIR" => Some(OsString::from("env-cache")),
+                "DARNER_DATA_DIR" => Some(OsString::from("env-data")),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(env_wins.cache_dir, Path::new("env-cache"));
+        assert_eq!(env_wins.data_dir, Path::new("env-data"));
+    }
+
+    #[test]
+    fn empty_home_and_system_base_vars_fall_through() {
+        let cfg = Config::resolve(FilePaths::default(), None, |k| match k {
+            "DARNER_HOME" | "LOCALAPPDATA" | "XDG_CACHE_HOME" => Some(OsString::new()),
+            "HOME" => Some(OsString::from("/tmp/user")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.cache_dir, Path::new("/tmp/user/.cache/darner/cache"));
+        assert_eq!(cfg.data_dir, Path::new("/tmp/user/.cache/darner/data"));
+
+        let err = Config::resolve(FilePaths::default(), None, |_| Some(OsString::new()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("DARNER_CACHE_DIR"), "{err}");
+    }
+
+    #[test]
+    fn configured_paths_include_page_files_when_set() {
+        let cfg = Config {
+            game_dir: Some("game".into()),
+            physical_pages_dir: Some("pages".into()),
+            cache_dir: "cache".into(),
+            data_dir: "data".into(),
+            test_titles: vec!["t1".into()],
+            source: None,
+        };
+        let all: Vec<&Path> = cfg.configured_paths().collect();
+        assert_eq!(
+            all,
+            vec![
+                Path::new("game"),
+                Path::new("pages"),
+                Path::new("t1"),
+                Path::new("cache"),
+                Path::new("data"),
+            ]
         );
     }
 
