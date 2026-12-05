@@ -200,17 +200,17 @@ fn part_speed(part: &str) -> Option<u32> {
         }
     };
     // Non-hundred DDR4 XMP speeds (`3333`, `3733`) only in documented G.Skill (`F4-3733C17...`)
-    // and Corsair (`CM...G...3333C16...`) rate fields, not arbitrary SKU digits.
+    // and Corsair (`CM...GX4M...3333C16...`) rate fields, not arbitrary SKU digits.
     let ddr4_vendor_rate = |i: usize, v: u32| {
         matches!(v, 3333 | 3733)
             && b.get(i + 4) == Some(&b'C')
             && digits(i + 5, 2).is_some()
             && b.get(i + 7).is_none_or(|c| !c.is_ascii_digit())
             && ((i == 3 && p.starts_with("F4-"))
-                || (i >= 3
+                || (i >= 4
                     && p.starts_with("CM")
                     && b[i - 1].is_ascii_alphabetic()
-                    && b[..i].windows(2).any(|w| w[0].is_ascii_digit() && w[1] == b'G')))
+                    && b[..i].windows(4).any(|w| w == b"GX4M")))
     };
     // Four digits standing alone (not part of a longer number).
     for i in 0..b.len() {
@@ -472,8 +472,8 @@ mod tests {
             assert_eq!(slow_sticks(&[stick(DDR4, DIMM, 2133, 2133, part), stick(DDR4, DIMM, 2133, 2133, part)]), Some((2133, rate)));
             assert_eq!(slow_sticks(&[stick(DDR4, DIMM, 2133, rate, part)]), None);
         }
-        // Unrelated OEM/numeric identifiers and unrecognised digits must not be guessed as speeds.
-        for part in ["M378A3333EB1-CWE", "CMK16GX4M2B3334C16", "F4-3735C17D-16GTZA"] {
+        // Unrelated OEM/numeric identifiers, DDR5 prefix, and unrecognised digits must not match.
+        for part in ["M378A3333EB1-CWE", "CMK16GX5M2B3333C16", "CMK16GX4M2B3334C16", "F4-3735C17D-16GTZA"] {
             assert_eq!(part_speed(part), None);
         }
         assert_eq!(slow_sticks(&[stick(DDR4, DIMM, 2133, 2133, "M378A3333EB1-CWE")]), None);
