@@ -396,6 +396,68 @@ fn can_ask() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// A console read that a question started and gave up on. Its thread still waits in
+/// `read_line` and holds the console's input, so a read started after it would get only the
+/// line after the next one: the next question takes this read's line instead.
+type Unanswered = std::sync::Mutex<Option<std::sync::mpsc::Receiver<String>>>;
+static UNANSWERED: Unanswered = std::sync::Mutex::new(None);
+
+/// The line the player types for the question just printed, or `None` when `wait` ran out.
+/// Every question of the start asks here, so one given up on never takes the next one's answer.
+fn answer(wait: Option<std::time::Duration>) -> Option<String> {
+    answer_from(&UNANSWERED, wait, |typed_early| {
+        if typed_early {
+            use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE};
+            // SAFETY: the process's own input handle; one that is no console's only makes the call fail.
+            unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
+        }
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        line
+    })
+}
+
+/// [`answer`], with the place the unanswered read is kept and the way a line is read given.
+/// `read` is told whether to drop what is typed and not read yet.
+fn answer_from(
+    kept: &Unanswered,
+    wait: Option<std::time::Duration>,
+    read: impl FnOnce(bool) -> String + Send + 'static,
+) -> Option<String> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
+    // A line that is already there was typed before this question was shown: not its answer,
+    // and neither are the lines typed after it, which no read has taken yet.
+    let unanswered = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let early = unanswered.as_ref().map(|rx| rx.try_recv());
+    let typed_early = matches!(early, Some(Ok(_)));
+    let waiting = unanswered.filter(|_| matches!(early, Some(Err(TryRecvError::Empty))));
+    let rx = match (waiting, wait) {
+        (Some(rx), _) => rx,
+        (None, None) => return Some(read(typed_early)),
+        (None, Some(_)) => {
+            let (tx, rx) = channel();
+            std::thread::Builder::new()
+                .name("console-answer".into())
+                .spawn(move || {
+                    let _ = tx.send(read(typed_early));
+                })
+                .ok()?;
+            rx
+        }
+    };
+    let Some(wait) = wait else {
+        return rx.recv().ok();
+    };
+    match rx.recv_timeout(wait) {
+        Ok(line) => Some(line),
+        Err(RecvTimeoutError::Timeout) => {
+            *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
+            None
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 /// Whether the first-start offer is still due: auto-detect never wrote to this file (no
 /// `DARNER_MENU_AUTO` mark) and the offer was not made before.
 fn auto_offer_due(lines: &[(String, String)]) -> bool {
@@ -427,13 +489,7 @@ fn offer_auto_detect(home: &Path) {
     let _ = std::io::stdout().flush();
     // A start nobody watches (a launcher or script with a console of its own) must not wait
     // here for ever: the answer is read on a thread of its own and given up on after a while.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().name("auto-offer".into()).spawn(move || {
-        let mut answer = String::new();
-        let _ = std::io::stdin().read_line(&mut answer);
-        let _ = tx.send(answer);
-    });
-    let Ok(answer) = rx.recv_timeout(OFFER_WAIT) else {
+    let Some(answer) = answer(Some(OFFER_WAIT)) else {
         println!();
         println!("No answer: not applied. `darner rig --write` or F1 AUTO-DETECT applies them later.");
         if let Err(e) = darner_hle::settings::write(&file, &offered_note(&file)) {
@@ -1740,8 +1796,7 @@ fn offer_dlss(picked: bool) {
     println!("{}", tr("play.dlss.licence"));
     print!("{}", tr("play.download_multiple"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `darner get-dlss` fetches them\r\n");
@@ -1790,8 +1845,7 @@ fn offer_fsr(card: &str) {
     println!("{}", tr("play.fsr.download_size"));
     print!("{}", tr("play.download_multiple"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `darner get-fsr` fetches them\r\n");
@@ -1948,8 +2002,7 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     println!("frame generation (2x) on this card.");
     print!("{}", tr("play.mfg.enable_prompt"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     let _ = std::fs::create_dir_all(&to);
     if !answer.trim().to_ascii_lowercase().starts_with('y') {
         let _ = std::fs::write(&declined, "asked once; F1, MFG UNLOCKER turns it on\r\n");
@@ -2230,8 +2283,7 @@ fn check_shader_model() -> Result<()> {
         let yes = if can_ask() {
             print!("{}", tr("play.download_single"));
             let _ = std::io::stdout().flush();
-            let mut answer = String::new();
-            let _ = std::io::stdin().read_line(&mut answer);
+            let answer = answer(None).unwrap_or_default();
             !answer.trim().to_ascii_lowercase().starts_with('n')
         } else {
             true
@@ -2954,13 +3006,43 @@ pub(crate) fn hold_window() {
     if std::io::stdin().is_terminal() {
         print!("{}", tr("play.press_enter_to_close"));
         let _ = std::io::stdout().flush();
-        let _ = std::io::stdin().read_line(&mut String::new());
+        let _ = answer(None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A question given up on leaves its read waiting. The next question gets that read's
+    /// line and starts no read of its own. A line typed before a question is not its answer,
+    /// and the read that follows is told to drop what else was typed by then.
+    #[test]
+    fn a_question_given_up_on_does_not_take_the_next_answer() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let kept = Unanswered::new(None);
+        let (typed, console) = channel::<String>();
+        let first = answer_from(&kept, Some(Duration::from_millis(10)), move |typed_early| {
+            assert!(!typed_early);
+            console.recv().unwrap_or_default()
+        });
+        assert_eq!(first, None);
+        let typing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = typed.send("n\n".into());
+        });
+        let second = answer_from(&kept, None, |_| "a second read".into());
+        typing.join().unwrap();
+        assert_eq!(second.as_deref(), Some("n\n"));
+        assert!(kept.lock().unwrap().is_none());
+
+        let (late, unanswered) = channel();
+        late.send("typed too late\n".to_string()).unwrap();
+        *kept.lock().unwrap() = Some(unanswered);
+        let third = answer_from(&kept, None, |typed_early| String::from(if typed_early { "y\n" } else { "kept the rest" }));
+        assert_eq!(third.as_deref(), Some("y\n"));
+    }
 
     /// The ten newest logs are kept whatever name they were written under,
     /// and other files are left alone.
