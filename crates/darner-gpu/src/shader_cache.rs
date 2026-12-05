@@ -110,7 +110,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 61] = [
+const KEYED: [&str; 62] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -172,6 +172,7 @@ const KEYED: [&str; 61] = [
     "DARNER_LEGACY_MIN",
     "DARNER_MOVREL_WATERFALL",
     "DARNER_LICM_CBUF",
+    "DARNER_MESH_COUNTS",
 ];
 
 /// What identifies a translation beside its container: the translator
