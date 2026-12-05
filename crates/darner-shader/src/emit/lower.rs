@@ -784,7 +784,8 @@ pub(super) use analysis::wave64_why_reasons;
 /// a frame on an RTX 2080 Ti (boat scene, 2026-12-02), but a test of PR #76 on an RTX 5090 showed
 /// dark speckled blotches on roads at sunset with 31 that were gone with 0, so 31 stays opt-in
 /// until the value that is not finite is found. It only acts where the legacy products are
-/// guarded (`host_rdna`: AMD RDNA cards, or `DARNER_HOST_RDNA=1`).
+/// guarded ([`host_rdna`]). Other hosts need to explicitly select the legacy
+/// product bit with `DARNER_RDNA_FLOAT`.
 fn legacy_finite() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| std::env::var("DARNER_LEGACY_FINITE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0) & 31)
@@ -1092,13 +1093,19 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The bits of [`super::rdna`] that count on this host.
+/// The bits of [`super::rdna`] that count on this host: all of
+/// [`super::rdna_float`]'s on RDNA, the explicitly selected host-neutral bits
+/// ([`super::rdna::NEUTRAL`]) on other hosts.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        super::configured_rdna_float().unwrap_or(0) & super::rdna::NEUTRAL
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read

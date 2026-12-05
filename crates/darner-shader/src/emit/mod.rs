@@ -512,7 +512,8 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
 /// `DARNER_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
+/// of them when it is unset on RDNA, `0` none. On other hosts only
+/// explicitly selected [`rdna::NEUTRAL`] bits count.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
 /// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
@@ -522,11 +523,12 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 ///
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn rdna_float() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        let value = std::env::var("DARNER_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
-    })
+    configured_rdna_float().unwrap_or(rdna::ALL) & rdna::ALL
+}
+
+fn configured_rdna_float() -> Option<u32> {
+    static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| std::env::var("DARNER_RDNA_FLOAT").ok().as_deref().and_then(parse_mask))
 }
 
 /// The bits of [`rdna_float`].
@@ -544,6 +546,11 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// Bits that other hosts can opt into. [`LEGACY`] can change the sign of
+    /// zero, so it stays disabled by default on those hosts. On an
+    /// RTX 2080 Ti (house save, Series S 2560x1440 DLSS Performance, hardware
+    /// ray tracing) it took 2.9 ms off the card's frame (51.6 -> 48.9 ms).
+    pub const NEUTRAL: u32 = LEGACY;
 }
 
 /// Loop limits of single programs (`DARNER_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any
@@ -612,13 +619,15 @@ fn translating_loop_limit() -> Option<u32> {
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(unset, |n| n & all)
+    value.and_then(parse_mask).map_or(unset, |n| n & all)
+}
+
+fn parse_mask(value: &str) -> Option<u32> {
+    let value = value.trim();
+    match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    }
 }
 
 /// Every `DARNER_*` switch the translator's sources name (`build.rs`,
