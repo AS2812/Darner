@@ -534,6 +534,9 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("DARNER_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1");
+    // The scene's size when the title draws it at the output's (no upscaler),
+    // for the budgets a wider one needs (`heap_budget::wide_scene`).
+    let mut full_scene = None;
     let images = if native_1440p {
         // Series S: its UI pool grown as well (`native_1440p::prepare`).
         let series_s = matches!(console, Console::SeriesS);
@@ -542,6 +545,11 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
+        // DLSS off, or at DLAA: the scene is the title's own, at `w`x`h`.
+        let dlaa = std::env::var("DARNER_DLSS_MODE").is_ok_and(|m| m.eq_ignore_ascii_case("dlaa"));
+        if !series_s && upscaler.is_none() && (!available.dlss || dlaa) {
+            full_scene = Some((w, h));
+        }
         // The output is the title's own settings' (`native_1440p::prepare`).
         // The host draws the frontend's legacy-canvas triangle by its size
         // (`DARNER_NATIVE_OUTPUT`, `draw.rs`).
@@ -631,7 +639,16 @@ pub fn run(
     if s_4k {
         println!("display        3840x2160 on Series S is experimental: on a card under 10 GB it may run out of video memory, stutter or crash (one test peaked at 5.6 GB)");
     }
-    let images = match heap_budget::rt_heap_asked(rt_heap).or(s_4k.then_some(heap_budget::S_4K_RT_HEAP)) {
+    // A scene wider than the console's 2560x1440 (21:9 or 32:9 with DLSS off
+    // or at DLAA): both budgets as big as such a scene was seen to need.
+    let wide = full_scene.and_then(heap_budget::wide_scene).filter(|_| series_x);
+    if let Some((heap, pool)) = wide {
+        println!("memory         a scene wider than 2560x1440: render-target heap {heap} MB, scene pool {pool} MB (unless DARNER_RT_HEAP_MB or DARNER_SCENE_POOL_MB says otherwise)");
+    }
+    let images = match heap_budget::rt_heap_asked(rt_heap)
+        .or(s_4k.then_some(heap_budget::S_4K_RT_HEAP))
+        .or(wide.map(|(heap, _)| u64::from(heap) << 20))
+    {
         Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, rt_heap, bytes) {
             Ok(()) => {
                 println!("memory         render-target heap {} MB (stock {} MB)", bytes >> 20, rt_heap.stock_heap >> 20);
@@ -657,7 +674,7 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+    let images = match heap_budget::scene_pool_asked().or(wide.map(|(_, pool)| pool * 16)).filter(|_| series_x) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
                 println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
