@@ -117,7 +117,8 @@ controller doesn't work, open an issue with the play log.
 ### Stuck at the account picker
 
 Press **Enter** on the keyboard (or **A** on an Xbox controller). It picks the
-offline local user, and the game carries on.
+offline local user, and the game carries on. To have it pressed for you at
+every start, set `DARNER_SKIP_START=1` (a line in `darner-settings.txt`).
 
 ## DLSS and frame generation
 
