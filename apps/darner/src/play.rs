@@ -1210,6 +1210,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_REFLEX",
         "DARNER_KEY_STICK_MENU",
         "DARNER_SHOW_CONSOLE",
+        "DARNER_LOG",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }
@@ -3141,8 +3142,12 @@ mod tests {
         let (again, more) = migrated("DARNER_MENU_SETTINGS_VERSION=1\r\nDARNER_THIN=1\r\nDARNER_MENU_RT=off\r\n").unwrap();
         assert_eq!((again.as_str(), more), ("DARNER_MENU_RT=off\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", vec!["DARNER_THIN=1".to_owned()]));
         // Nothing to take out: only the version is added.
-        let (plain, none) = migrated("DARNER_MENU_RES=1440\r\n").unwrap();
-        assert_eq!((plain.as_str(), none.len()), ("DARNER_MENU_RES=1440\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", 0));
+        let (plain, none) = migrated("DARNER_MENU_RES=1440\r\nDARNER_LOG=warn,darner_gpu::streamline=info\r\n").unwrap();
+        assert_eq!(
+            plain,
+            "DARNER_MENU_RES=1440\r\nDARNER_LOG=warn,darner_gpu::streamline=info\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
+        );
+        assert!(none.is_empty());
     }
 
     /// RAY TRACING goes to the card's ray tracing cores where it has them, unless the switch
