@@ -20095,10 +20095,24 @@ impl Host {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
+        let (width, height) = (desc.Width as u32, desc.Height);
+        let mut placement = placement;
+        let mut overlay_centered = false;
         let over = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
-            Some((over, D3D12_RESOURCE_STATES(over_state as i32), crate::compose::view(&over_desc)?))
+            let format = crate::compose::view(&over_desc)?;
+            // The Series X native profile keeps a 16:9 legacy UI surface.
+            if crate::asked_for!("DARNER_NATIVE_1440P")
+                && let Some(centered) = placement[1].center_legacy_ui(
+                    (over_desc.Width, over_desc.Height),
+                    (width, height),
+                )
+            {
+                placement[1] = centered;
+                overlay_centered = true;
+            }
+            Some((over, D3D12_RESOURCE_STATES(over_state as i32), format))
         });
         // The composer's work: the base plane's view format, and the overlay
         // if there is one (both must be views a shader can read).
@@ -20129,7 +20143,6 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
-        let (width, height) = (desc.Width as u32, desc.Height);
         // A present published for the sender ([`present_sent`]) has returned
         // before the swap chain is touched again, and before the presenter's
         // lock is taken, which the sender takes after its call. (Whatever the
@@ -20297,6 +20310,7 @@ impl Host {
                 _ => None,
             };
             let (scene, scene_state) = sharpened.as_ref().map_or((texture, state), |(t, s)| (t, *s));
+            let mut centered_ui = None;
             let composed = if let Some((base_fmt, over)) = planes {
                 if let Some((over, ..)) = over {
                     copy.keep(over);
@@ -20314,7 +20328,14 @@ impl Host {
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     crate::barstat::rb(list, &pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
-                    if let Err(err) = composer.record(
+                    // (With HDR, Streamline is given no UI plane: none is made.)
+                    let capture_ui = overlay_centered && !video && !crate::host::hdr_active()
+                        && crate::streamline::framegen_kind() == Some("DLSS")
+                        && crate::streamline::framegen_wanted() != 0;
+                    let clear_bars = overlay_centered && crate::asked_for!("DARNER_REMOVE_CINEMA_BARS");
+                    // Only where the interface is centred at its own shape.
+                    let menu_sides = overlay_centered && crate::compose::menu_sides();
+                    match composer.record(
                         self,
                         compose_slot,
                         list,
@@ -20322,13 +20343,22 @@ impl Host {
                         over.map(|(over, _, over_fmt)| (over, over_fmt, placement[1])),
                         &back,
                         (width, height),
+                        capture_ui,
+                        clear_bars,
+                        menu_sides,
                     ) {
-                        copy.close();
-                        drop(back);
-                        // The mutex goes back first: the fallback present locks it again.
-                        drop(presentation);
-                        tracing::warn!(%err, fallback = output_format.is_none(), "could not record display composite");
-                        return show_base_only();
+                        Ok(ui) => centered_ui = ui,
+                        Err(err) => {
+                            copy.close();
+                            drop(back);
+                            // The mutex goes back first: the fallback present locks it again.
+                            drop(presentation);
+                            tracing::warn!(%err, fallback = output_format.is_none(), "could not record display composite");
+                            return show_base_only();
+                        }
+                    }
+                    if let Some(ui) = &centered_ui {
+                        copy.keep(ui);
                     }
                     // Once for two planes, once for one plane placed.
                     static ONCE: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
@@ -20339,6 +20369,7 @@ impl Host {
                             height,
                             base_format = base_fmt.0,
                             overlay_format = over.map(|(_, _, f)| f.0),
+                            clear_bars,
                             ?placement,
                             "display output: compositing the planes (an overlay, or part of a plane or a place on the screen)"
                         );
@@ -20377,6 +20408,9 @@ impl Host {
                     None,
                     &back,
                     (width, height),
+                    false,
+                    false,
+                    false,
                 ) {
                     copy.close();
                     tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
@@ -20570,7 +20604,12 @@ impl Host {
                 frame,
                 crate::streamline::Planes {
                     base: (scene, scene_state.0 as u32),
-                    overlay: overlay.filter(|_| composed),
+                    has_overlay: composed && overlay.is_some(),
+                    ui_color: if overlay_centered {
+                        centered_ui.as_ref().map(|ui| (ui, crate::compose::UI_COLOR_STATE.0 as u32))
+                    } else {
+                        overlay.filter(|_| composed)
+                    },
                     size: [width, height],
                 },
                 video,

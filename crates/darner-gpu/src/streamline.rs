@@ -3089,7 +3089,8 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 /// it), the host states they are in, and the back buffer's size.
 pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
-    pub overlay: Option<(&'a ID3D12Resource, u32)>,
+    pub has_overlay: bool,
+    pub ui_color: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
 }
 
@@ -3166,7 +3167,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     let on = if fg_active {
         // Where the interface is no plane of its own (Series X): the copy of
         // this texture taken in front of the title's interface composite.
-        let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+        let hudless = if !planes.has_overlay && hudless_wanted() { hudless_for(planes.base.0) } else { None };
         let fresh = {
             let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
             latest
@@ -3198,10 +3199,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // blends it). On an HDR output the interface plane is SDR and the
             // back buffer PQ, so only the scene (PQ, as the back buffer) is
             // tagged and frame generation finds the interface by the difference.
-            if let Some((over, over_state)) = planes.overlay {
+            if planes.has_overlay {
                 resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
-                if !crate::host::hdr_active() {
-                    resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+                if let Some((ui, state)) = planes.ui_color.filter(|_| !crate::host::hdr_active()) {
+                    resources.push((abi::Resource::texture(ui.as_raw(), state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
                 }
             } else if let Some(copy) = &hudless {
                 // One plane with the interface drawn into it: the copy taken in
@@ -3228,7 +3229,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 render = ?camera.render,
                 output = ?camera.output,
                 back_buffer = ?planes.size,
-                interface_plane = planes.overlay.is_some(),
+                interface_plane = planes.has_overlay,
+                ui_color = planes.ui_color.is_some(),
                 interface_free_copy = hudless.is_some(),
                 depth_state = format_args!("{:#x}", resources[0].0.state),
                 motion_state = format_args!("{:#x}", resources[1].0.state),
@@ -3442,7 +3444,7 @@ const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
 
-fn framegen_wanted() -> u32 {
+pub(crate) fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,

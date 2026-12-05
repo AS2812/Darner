@@ -1040,6 +1040,7 @@ const SAFE_START_LEAVES_OUT: &[&str] = &[
     "DARNER_TEXTURE_QUALITY",
     "DARNER_FULLSCREEN",
     "DARNER_HDR",
+    "DARNER_ASPECT",
 ];
 
 /// Whether a Shift key is held as the program starts.
@@ -1467,6 +1468,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // The default exact programs follow ray tracing; any other value set by hand stays.
     if rt != "off" && s.get("DARNER_EXACT64").is_some_and(|v| v == EXACT64_NO_RT) {
         s.insert("DARNER_EXACT64".to_owned(), EXACT64_RT.to_owned());
+    }
+    // ASPECT RATIO is a Series X row: a value saved there is not used on Series S.
+    if series_s {
+        s.remove("DARNER_ASPECT");
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("DARNER_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -3554,6 +3559,17 @@ DARNER_MENU_ULTRA=1
         assert_eq!(get(&run("DARNER_HW_RT=1\r\n"), "DARNER_MENU_RT").as_deref(), Some("hardware"));
         assert_eq!(get(&run("DARNER_BVH_BUILDER=1\r\n"), "DARNER_MENU_RT").as_deref(), Some("software"));
         assert_eq!(get(&run(""), "DARNER_MENU_RT").as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn the_aspect_ratio_is_a_series_x_choice() {
+        let run = |text: &str| settings(&options(), &parse_menu(text), Some(Path::new("sdk"))).0;
+        let x = run("DARNER_MENU_CONSOLE=series-x\r\nDARNER_ASPECT=21:9\r\n");
+        assert_eq!(x.get("DARNER_ASPECT").map(String::as_str), Some("21:9"));
+        // Left from Series X: not used on Series S (its UI pool is sized for 16:9).
+        let s = run("DARNER_MENU_CONSOLE=series-s\r\nDARNER_MENU_S_OUT=1440\r\nDARNER_ASPECT=21:9\r\n");
+        assert!(!s.contains_key("DARNER_ASPECT"));
+        assert!(SAFE_START_LEAVES_OUT.contains(&"DARNER_ASPECT"));
     }
 
     #[test]
