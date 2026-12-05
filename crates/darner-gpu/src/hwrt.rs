@@ -2684,12 +2684,40 @@ fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap>, usi
     Some((heap, 0))
 }
 
+/// Whether BLASes that may be refitted (built with ALLOW_UPDATE) take committed buffers rather
+/// than units in the shared heaps (`DARNER_HW_RT_REFIT_COMMITTED`, on unless `0`; `0`: placed
+/// like the rest).
+///
+/// On an RX 7900 XTX with hardware RT, refitted BLASes placed in reused heap units page-faulted
+/// ("device hung", 0x887A0006) during waves of in-place refits. BLASes in committed buffers, or
+/// in heap units never reused, did not. Runs with refits off were clean, and so were runs with this
+/// switch on.
+fn refit_committed() -> bool {
+    let on = crate::toggled!("DARNER_HW_RT_REFIT_COMMITTED");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            on,
+            "hwrt: refittable BLASes in committed buffers (DARNER_HW_RT_REFIT_COMMITTED)"
+        )
+    });
+    on
+}
+
 /// A BLAS buffer of `bytes`: placed in a shared heap when it fits one and
-/// the switch is on, else committed ([`create_default_buffer`]).
-fn create_blas_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+/// the switch is on, unless it is `refittable` and [`refit_committed`] is on;
+/// else committed ([`create_default_buffer`]).
+fn create_blas_buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+    refittable: bool,
+) -> windows::core::Result<ID3D12Resource> {
     let started = std::time::Instant::now();
     let width = bytes.max(256).next_multiple_of(256);
-    let placed = if width <= BLAS_HEAP_LARGEST && crate::toggled!("DARNER_HW_RT_BLAS_HEAPS") {
+    let placed = if width <= BLAS_HEAP_LARGEST
+        && crate::toggled!("DARNER_HW_RT_BLAS_HEAPS")
+        && !(refittable && refit_committed())
+    {
         place_blas_buffer(device, width)
     } else {
         None
@@ -3425,7 +3453,7 @@ impl HwRtManager {
             need
         };
         let buffer = if kind == AsKind::Blas {
-            create_blas_buffer(&self.device, alloc_size)
+            create_blas_buffer(&self.device, alloc_size, allow_update)
         } else {
             create_default_buffer(
                 &self.device,
