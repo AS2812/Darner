@@ -540,7 +540,14 @@ pub fn init(asked: &Asked) -> Available {
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
         );
     }
-    let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
+    let fsr_requested = asked.fsr_framegen && available.dlss;
+    // AUTO can wait until swap-chain creation to load its FSR 3 fallback
+    // when Streamline reports that DLSS Frame Generation is supported.
+    let defer_fsr = fsr_requested && available.framegen && !fsr::ml_requested();
+    if defer_fsr {
+        fsr::defer(&asked.fidelityfx_dir);
+    }
+    let fsr_framegen = fsr_requested && !defer_fsr && fsr::init(&asked.fidelityfx_dir);
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
@@ -747,7 +754,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
             Some(NoDlss::Other(_)) => "DLSS UPSCALING DID NOT START (SEE THE LOG)",
             _ => "DLSS UPSCALING IS OFF: TURN IT ON IN F1 > DLSS",
         }.into());
-    } else if f.fsr_asked && !f.fsr_loaded {
+    } else if f.fsr_asked && !f.fsr_loaded && !fsr::may_load() {
         lines.push("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND".into());
         lines.push("(AMD FIDELITYFX DLLS, DARNER_FIDELITYFX_DIR)".into());
     } else if no_dlss_fg {
