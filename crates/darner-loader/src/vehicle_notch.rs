@@ -126,7 +126,7 @@ unsafe fn notch(owner: usize, player: usize) {
     if owner == 0 || player == 0 {
         return;
     }
-    // SAFETY (whole block): the reads follow the producer's own; the calls
+    // SAFETY: (whole block) the reads follow the producer's own; the calls
     // are the title functions it and the PS5 block call, on the title's
     // thread, with the arguments they are given there.
     unsafe {
