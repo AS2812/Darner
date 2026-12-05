@@ -89,6 +89,7 @@ pub unsafe fn apply() -> Vec<String> {
                 std::env::set_var(var, v);
                 std::env::set_var(marker, "1");
             },
+            // SAFETY: the caller's: no other thread yet.
             None => unsafe {
                 std::env::remove_var(var);
                 std::env::remove_var(marker);

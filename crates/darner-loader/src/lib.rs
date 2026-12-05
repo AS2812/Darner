@@ -21,6 +21,8 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
