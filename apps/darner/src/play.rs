@@ -812,19 +812,55 @@ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: 
                 if crate::preload_resume::on() {
                     crate::preload_resume::clear(mark);
                 }
-                // The marker records a completed preload. Its presence alone matters.
-                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
-                });
-                if let Err(e) = written {
-                    println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
-                }
+                write_mark(mark);
             }
             println!("{}", tr_format("play.preload.finished", &[&minutes]));
         }
         Ok(s) => println!("{}", tr_format("play.preload.stopped", &[&s, &minutes])),
         Err(e) => println!("{}", tr_format("play.preload.spawn_failed", &[&e])),
     }
+}
+
+/// The marker records a completed preload. Its presence alone matters.
+fn write_mark(mark: &Path) {
+    let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+    });
+    if let Err(e) = written {
+        println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
+    }
+}
+
+/// `darner preload` from a shell or a script, over every known pipeline of the whole title:
+/// recorded as the first start's preload window records its own, in the mark the next
+/// `darner play` waits for ([`done_mark`], `shared`: DARNER_WARM_SHARED), so that start does not
+/// run the whole preload a second time (it did, 30.6 min, after a script's
+/// `darner preload <game folder> --all` that had just finished).
+/// Not with a named cache (benches, tests): the mark is for the default cache.
+pub(crate) fn record_preload(shared: bool) {
+    if darner_core::folders::cache_named() {
+        return;
+    }
+    let (Ok(home), Ok(program)) = (home(), std::env::current_exe()) else { return };
+    let by_content = shared.then(|| shared_mark(&home)).flatten();
+    if let Some(mark) = done_mark(&home, &program, by_content) {
+        write_mark(&mark);
+    }
+}
+
+/// A folder `darner preload` was given is the whole title when it is the one the preload window
+/// gives it: the folder of the game's executable (where `prepare` finds [`GAME`]), or the
+/// configured `game_dir`. A subfolder is not: `translate::precompile` reads only what it is given.
+pub(crate) fn is_title_folder(folder: &Path) -> bool {
+    let configured = darner_core::Config::load().ok().and_then(|c| c.game_dir);
+    title_folder_in(folder, configured.as_deref())
+}
+
+fn title_folder_in(folder: &Path, configured: Option<&Path>) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    folder.is_dir()
+        && (folder.join(GAME).is_file()
+            || configured.and_then(canonical).is_some_and(|c| canonical(folder) == Some(c)))
 }
 
 /// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
@@ -2370,6 +2406,12 @@ fn relaunched() -> bool {
     std::env::var_os("DARNER_MENU_PLAY").is_some() || std::env::var_os("DARNER_RELAUNCHED_FROM").is_some()
 }
 
+/// The mark a completed preload leaves, there or not: the content mark (`by_content`) when the
+/// start's settings ask for one, else this exe's. `prepare` and `record_preload` both use it.
+fn done_mark(home: &Path, program: &Path, by_content: Option<PathBuf>) -> Option<PathBuf> {
+    by_content.or_else(|| mark_path(home, program))
+}
+
 /// The warmed mark for this exe's bytes, there or not.
 fn mark_path(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
@@ -2703,7 +2745,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // this exe's bytes: the pipelines are in the host library, which any build of the same translator reads.
     let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
     let warmup_mark = if restart || named_cache || !first_start { None } else { window_mark(&home, &program, by_content.as_deref()) };
-    let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
+    let preload_mark = (!restart).then(|| done_mark(&home, &program, by_content.clone())).flatten();
     if let Some(mark) = &warmup_mark
         && says_not_preloaded(mark, crate::preload_resume::on())
     {
@@ -3271,6 +3313,61 @@ mod tests {
         assert!(!says_not_preloaded(&mark, true), "finished record");
         assert!(says_not_preloaded(&mark, false), "switch off: as on main");
         assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
+    }
+
+    #[test]
+    fn a_preload_from_a_shell_writes_the_mark_the_next_start_waits_for() {
+        // `record_preload` writes `done_mark`, which `prepare` also takes its mark from: with
+        // DARNER_WARM_SHARED the content mark, without it the exe's. Either way the window's
+        // mark is there afterwards.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("darner.exe");
+        std::fs::write(&program, b"one build").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+
+        assert_eq!(done_mark(dir.path(), &program, Some(shared.clone())), Some(shared.clone()));
+        write_mark(&done_mark(dir.path(), &program, Some(shared.clone())).unwrap());
+        assert!(window_mark(dir.path(), &program, Some(&shared)).is_none(), "shared on");
+        assert!(window_mark(dir.path(), &program, None).is_some(), "its own mark is a separate one");
+
+        assert_eq!(done_mark(dir.path(), &program, None), mark_path(dir.path(), &program));
+        write_mark(&done_mark(dir.path(), &program, None).unwrap());
+        assert!(window_mark(dir.path(), &program, None).is_none(), "shared off");
+    }
+
+    #[test]
+    fn only_the_title_folder_is_the_whole_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = dir.path().join("game");
+        let sub = title.join("data");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(title.join(GAME), b"").unwrap();
+        let other = dir.path().join("configured");
+        std::fs::create_dir_all(&other).unwrap();
+
+        assert!(title_folder_in(&title, None), "the folder of the game's executable");
+        assert!(!title_folder_in(&sub, None), "a subfolder of it");
+        assert!(!title_folder_in(&title.join(GAME), None), "a file");
+        assert!(title_folder_in(&other, Some(&other)), "the configured game_dir");
+        assert!(title_folder_in(&other.join("."), Some(&other)), "the same folder written another way");
+        assert!(!title_folder_in(&other, Some(&title)), "another folder than the configured one");
+    }
+
+    #[test]
+    fn a_preload_mark_can_be_written_twice() {
+        // The preload window's `darner preload --all` records it, then the start that opened the
+        // window records it again: the second write keeps it.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = mark_path(dir.path(), &program).unwrap();
+        assert!(!mark.parent().unwrap().exists());
+
+        write_mark(&mark);
+        assert!(warmup_mark(dir.path(), &program).is_none());
+        write_mark(&mark);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
     }
 
     /// The default bindings are written where there is no file, and a file that is there is

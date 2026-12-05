@@ -406,7 +406,7 @@ fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> P
 
 /// `DARNER_WARM_SHARED=1`: `warm --used` stores what it makes in the host pipeline library
 /// (`host-pipelines.bin`) and marks it done without the program's path (default: off).
-fn shared_on() -> bool {
+pub(crate) fn shared_on() -> bool {
     std::env::var_os("DARNER_WARM_SHARED").is_some_and(|v| v == "1")
 }
 

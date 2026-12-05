@@ -814,6 +814,9 @@ fn main() -> Result<()> {
             play::explain_preload();
             // DARNER_PRELOAD_CONTROLS=1: the window's limit and pause arrive on stdin.
             preload_gate::start();
+            // The whole title, as the window preloads it: none given (the configured folders), or
+            // each one the title's folder. A subfolder or a file is part of it: not recorded below.
+            let whole_title = paths.iter().all(|p| play::is_title_folder(p));
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);
@@ -828,7 +831,16 @@ fn main() -> Result<()> {
                 }
             );
             warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            warm::into_library(jobs)?;
+            // Every known pipeline made, for the whole title: what the first start's preload
+            // window runs, so recorded the same way (the next start of this darner.exe does not
+            // preload again).
+            // DARNER_WARM_SHARED: here in the environment only (the window's child gets it from the
+            // start's settings, which `prepare` puts there), so given, not read again.
+            if !used && whole_title {
+                play::record_preload(warm::shared_on());
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
