@@ -1153,6 +1153,7 @@ fn safe_start() -> bool {
 const SETTINGS_VERSION: u32 = 2;
 /// A `DARNER_MENU_` name: kept in the file by the menu, never a switch of the run.
 const SETTINGS_VERSION_KEY: &str = "DARNER_MENU_SETTINGS_VERSION";
+const UPDATE_CHECK: &str = "DARNER_UPDATE_CHECK";
 /// The version line a launcher puts in a settings file it makes (`darner rig`), so the next
 /// start has nothing to ask.
 pub(crate) fn settings_version() -> (&'static str, &'static str) {
@@ -1180,6 +1181,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_ADVISOR",
         // (The opt-out of the per-start picks, `auto_switches`: the player's own choice.)
         "DARNER_AUTO_SWITCHES",
+        UPDATE_CHECK,
         PRELOAD_JOBS,
         "DARNER_FPS_LINE",
         "DARNER_HUD_SIDE",
@@ -1740,13 +1742,30 @@ fn tag_name(json: &str) -> Option<&str> {
     Some(&rest[..rest.find('"')?])
 }
 
+/// Whether `DARNER_UPDATE_CHECK=0` turns the update check off: `--set` first, then the settings
+/// file (darner-settings.txt), then the environment. The check runs in `play` itself, which
+/// gets the settings file's switches only when it starts the title, so the environment alone
+/// missed a `DARNER_UPDATE_CHECK=0` written there.
+fn update_check_off(menu: &[(String, String)], more: &[String], environment: Option<&str>) -> bool {
+    let set = more
+        .iter()
+        .map(|m| darner_core::renamed::new_names(m))
+        .filter_map(|m| {
+            let (k, v) = m.split_once('=')?;
+            (k.trim() == UPDATE_CHECK).then(|| v.trim().to_owned())
+        })
+        .next_back();
+    let saved = menu.iter().rev().find(|(k, _)| k == UPDATE_CHECK).map(|(_, v)| v.trim()).filter(|v| !v.is_empty());
+    set.as_deref().or(saved).or(environment).is_some_and(|v| v.trim() == "0")
+}
+
 /// Looks up the newest release in the background while the game starts, and when it is
 /// newer than this build says so in the console and at the top of the picture (the start
 /// notice is put together at the first frame, long after the answer comes). One small
 /// request for the release's name, with Windows' own curl.exe and a 5 s limit; nothing is
 /// downloaded or sent but the request. `DARNER_UPDATE_CHECK=0` turns it off.
-fn check_for_update() {
-    if std::env::var("DARNER_UPDATE_CHECK").is_ok_and(|v| v.trim() == "0") || release_of(darner_hle::start_notice::BUILD).is_none() {
+fn check_for_update(off: bool) {
+    if off || release_of(darner_hle::start_notice::BUILD).is_none() {
         return;
     }
     std::thread::spawn(|| {
@@ -2620,7 +2639,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
-    check_for_update();
     if let Some((ram, files)) = darner_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
     {
@@ -2636,6 +2654,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     #[cfg(windows)]
     offer_auto_detect(&home);
     let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // After the settings file is read: its `DARNER_UPDATE_CHECK=0` (and `--set`'s) count too.
+    let update_check = std::env::var(UPDATE_CHECK).ok();
+    check_for_update(update_check_off(&menu, &o.more, update_check.as_deref()));
     // Safe start: Shift held while starting leaves the saved picture choices out of this
     // start (the file is not changed), so a choice the PC cannot run (4K with hardware
     // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
@@ -3046,6 +3067,22 @@ mod tests {
         assert_eq!(third.as_deref(), Some("y\n"));
     }
 
+    #[test]
+    fn the_update_check_follows_the_settings_file_and_set() {
+        let off = |text, items: &[&str], environment| {
+            let more = items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+            update_check_off(&parse_menu(text), &more, environment)
+        };
+        assert!(!off("", &[], None));
+        assert!(off("", &[], Some("0")));
+        assert!(off("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=\r\n", &[], Some("0")));
+        assert!(!off("DARNER_UPDATE_CHECK=1\r\n", &[], Some("0")));
+        assert!(off("DARNER_UPDATE_CHECK=0\r\n", &[], Some("1")));
+        assert!(off("", &["VICTORY_UPDATE_CHECK=0"], None));
+        assert!(!off("DARNER_UPDATE_CHECK=0\r\n", &["DARNER_UPDATE_CHECK=1"], None));
+        assert!(off("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=0\r\n", &[], None));
+    }
+
     /// The ten newest logs are kept whatever name they were written under,
     /// and other files are left alone.
     #[test]
@@ -3129,11 +3166,11 @@ mod tests {
 
     #[test]
     fn an_older_settings_file_loses_its_engine_switches_once() {
-        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\n";
+        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\n";
         let (new, gone) = migrated(old).unwrap();
         assert_eq!(
             new,
-            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
+            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
         );
         assert_eq!(gone, ["DARNER_ALIAS_TARGETS=0", "DARNER_TEX_PARK=", "DARNER_RELAY=2"]);
         assert!(migrated(&new).is_none());
