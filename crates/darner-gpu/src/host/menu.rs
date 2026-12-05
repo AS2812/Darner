@@ -643,7 +643,7 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_NARROW_BARRIERS", label: "menu.setting.narrow_gpu_barriers", values: UNSET_ON, live: false },
     Item { var: "DARNER_INDIRECT_BATCH", label: "menu.setting.indirect_batch", values: STAGES, live: false },
     Item { var: "DARNER_CARD_BUFFERS_MIN_KB", label: "menu.setting.card_compare_threshold", values: &[("64", "64"), ("1024", "1024")], live: false },
-    Item { var: "DARNER_PORT_CONSTANTS", label: "menu.setting.constants_heap_in_place", values: UNSET_ON, live: false },
+    Item { var: "DARNER_PORT_CONSTANTS", label: "menu.setting.constants_heap_in_place", values: &[("", "menu.value.auto"), ("0", "menu.value.off"), ("1", "menu.value.on")], live: false },
     // THIN records the title's list calls on our threads: switches for it and for what goes with it.
     // Faces without skin come from the first start, before the pipelines are made, with THIN on or off
     // (PR 66: RTX 5070, 5070 Ti and 5080); on a Ryzen 5 9600X with an RTX 5080 THIN was the faster
@@ -4499,6 +4499,17 @@ mod tests {
     #[test]
     fn drawn_text_keeps_the_fonts_letters() {
         assert_eq!(drawn_text("a; b'c"), "A, B C");
+    }
+
+    /// `DARNER_PORT_CONSTANTS` unset is neither on nor off: the card side follows `port.rs` (on except
+    /// on RTX 30 cards) while xmem does not arrange the heap. So the row shows it as AUTO, and OFF
+    /// writes `0`, which both halves read as off.
+    #[test]
+    fn port_constants_row_shows_unset_as_auto_and_offers_off() {
+        let item = ITEMS.iter().find(|i| i.var == "DARNER_PORT_CONSTANTS").expect("the row");
+        assert_eq!(setting_value(item, "").0, "menu.value.auto");
+        assert_eq!(setting_value(item, "0").0, "menu.value.off");
+        assert_eq!(setting_value(item, "1").0, "menu.value.on");
     }
 
     /// The read-only line: never run, all still auto, or how many the player changed.
