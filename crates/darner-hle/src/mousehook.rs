@@ -858,8 +858,13 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     });
 }
 
+/// `n` bytes at `rva`, or none when they would end past the image: another
+/// title's image can be smaller than this build's offsets.
 fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
-    // SAFETY: within mapped `.text`.
+    if rva.saturating_add(n) > crate::runtime::image_size(base) {
+        return Vec::new();
+    }
+    // SAFETY: inside the mapped image, whose headers gave its size.
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
 }
 
@@ -1831,14 +1836,22 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    // SAFETY: caller guarantees `base` is the mapped title image; validate the
-    // exact v1.0.2.1 prologue before enabling read-only pause-menu queries.
-    if bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) == LOOK_PULL_PROLOGUE {
+    // Validate the exact v1.0.2.1 prologue before enabling read-only
+    // pause-menu queries, or any hook: every offset below is that build's.
+    let known = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) == LOOK_PULL_PROLOGUE;
+    if known {
         READ_BASE.store(base, Ordering::Release);
     }
     darner_gpu::frame::set_pause_probe(is_pause_menu_open);
     if !gameinput::native_mouse_enabled() {
         tracing::info!("native mouse aiming disabled (DARNER_NATIVE_MOUSE=0)");
+        return;
+    }
+    if !known {
+        tracing::warn!(
+            found = ?bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()),
+            "native mouse camera hook skipped: prologue at 0x140e4e3d0 differs (another title/build?)"
+        );
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
@@ -2082,6 +2095,19 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A synthetic image of 0x100 bytes: `e_lfanew` 0x40, `SizeOfImage` at 0x40 + 0x50.
+    #[test]
+    fn bytes_reads_nothing_past_the_image() {
+        let mut image = vec![0u8; 0x100];
+        image[0x3c] = 0x40;
+        image[0x90..0x94].copy_from_slice(&0x100u32.to_le_bytes());
+        image[0xf8..].copy_from_slice(&[7; 8]);
+        let base = image.as_ptr() as usize;
+        assert_eq!(bytes(base, 0xf8, 8), [7; 8]);
+        assert!(bytes(base, 0xf9, 8).is_empty());
+        assert!(bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()).is_empty());
+    }
 
     #[repr(C)]
     struct HudEntry {
