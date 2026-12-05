@@ -55,7 +55,7 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: InstructionWords,
     /// Added to the VGPR numbers [`Instruction::fields`] gives: (destinations,
     /// sources). Machine words hold VGPRs 0-255; a rewritten program
     /// (`crate::fold`) names VGPRs past those through a base.
@@ -66,9 +66,39 @@ pub struct Instruction {
     name: Option<&'static str>,
 }
 
+/// GFX10 instructions use at most five dwords: two base words and up to
+/// three extra image addresses. Keeping these inline avoids one allocation
+/// for every instruction decoded and another each time the IR clones it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstructionWords {
+    data: [u32; 5],
+    len: u8,
+}
+
+impl InstructionWords {
+    pub fn as_slice(&self) -> &[u32] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
+impl std::ops::Deref for InstructionWords {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for InstructionWords {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        &mut self.data[..usize::from(self.len)]
+    }
+}
+
 impl Instruction {
-    /// An instruction of these words, its name resolved.
-    pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
+    /// A single-word instruction inserted by the IR rewriter.
+    pub(crate) fn single_word(offset: usize, encoding: Encoding, opcode: u16, word: u32) -> Self {
+        let words = InstructionWords { data: [word, 0, 0, 0, 0], len: 1 };
         Self { offset, encoding, opcode, words, vgpr_base: (0, 0), name: name(encoding, opcode) }
     }
 
@@ -296,11 +326,16 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         }
     };
     let opcode = opcode as u16;
+    let mut data = [0; 5];
+    data[0] = w;
+    for (i, dw) in data[..len].iter_mut().enumerate().skip(1) {
+        *dw = word(i)?;
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words: InstructionWords { data, len: len as u8 },
         vgpr_base: (0, 0),
         name: name(encoding, opcode),
     })
@@ -469,6 +504,22 @@ mod tests {
                 (44, 1, "s_endpgm"),
             ]
         );
+    }
+
+    #[test]
+    fn keeps_all_five_image_words_and_rejects_a_truncated_instruction() {
+        let image = [0xF080_0F0E, 0, 0x0102_0304, 0x0506_0708, 0x090A_0B0C];
+        let mut code = bytes(&image);
+        assert!(matches!(
+            decode(&code[..16]),
+            Err(ShaderError::Isa { offset: 0, reason: "instruction runs past the end of the code" })
+        ));
+        code.extend_from_slice(&S_ENDPGM.to_le_bytes());
+        let list = decode(&code).unwrap();
+        assert_eq!(list[0].encoding, Encoding::Mimg);
+        assert_eq!(list[0].words.as_slice(), &image);
+        assert_eq!(list[1].offset, 20);
+        assert_eq!(list[1].words.as_slice(), &[S_ENDPGM]);
     }
 
     #[test]

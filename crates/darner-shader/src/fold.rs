@@ -421,7 +421,8 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
         unreachable!("a VALU encoding")
     };
     let mut side = Side::default();
-    let mut w = inst.words.clone();
+    let mut w = inst.words;
+    let mut word_count = w.len();
     let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
     let dwords = |i: usize| match v.src.get(i) {
         Some(&Operand::Scalar { dwords, .. } | &Operand::Vector { dwords, .. }) => dwords,
@@ -557,7 +558,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
             w[1] = w1;
             // a literal mask operand became an inline 0: the literal goes with it
             if w.len() == 3 && !(0..3).any(|i| w1 >> (9 * i) & 0x1FF == 255) {
-                w.truncate(2);
+                word_count = 2;
             }
         }
         _ => unreachable!("a VALU encoding"),
@@ -588,16 +589,16 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
             _ if name.ends_with("_co_ci_u32") => (w[0] >> 17 & 0xFF, hi, hi),
             _ => (w[0] >> 17 & 0xFF, 0, hi),
         };
-        let mut v3 = vec![
+        side.words = vec![
             0b11_0101 << 26 | op << 16 | sdst << 8 | dst,
             src0 | vsrc1 << 9 | src2 << 18,
         ];
         if src0 == 255 {
-            v3.push(w[1]);
+            side.words.push(w[1]);
         }
-        w = v3;
+    } else {
+        side.words = w[..word_count].to_vec();
     }
-    side.words = w;
     Ok(side)
 }
 
@@ -658,8 +659,8 @@ fn writes_memory(inst: &Instruction, name: &str) -> bool {
 /// The copy of vector memory instruction `inst` for `half`: its VGPRs moved to
 /// the twins for the upper half.
 fn memory_copy(inst: &Instruction, name: &str, half: Half, x: &Spare) -> Result<Side, Why> {
-    let mut w = inst.words.clone();
-    let byte = |w: &mut Vec<u32>, i: usize, shift: u32| -> Result<(), Why> {
+    let mut w = inst.words;
+    let byte = |w: &mut [u32], i: usize, shift: u32| -> Result<(), Why> {
         let v = w[i] >> shift & 0xFF;
         let v = twin(v, half, x)?;
         w[i] = w[i] & !(0xFF << shift) | v << shift;
@@ -741,7 +742,7 @@ fn memory_copy(inst: &Instruction, name: &str, half: Half, x: &Spare) -> Result<
         }
         _ => return Err("an export or interpolation"),
     }
-    Ok(Side { words: w, reads, writes: Vec::new() })
+    Ok(Side { words: w.to_vec(), reads, writes: Vec::new() })
 }
 
 /// The bitwise 64-bit scalar operations, which act on each dword alone.
@@ -1187,8 +1188,7 @@ impl Fold<'_> {
                 n if n.starts_with("s_cbranch") => return Err("a debug branch"),
                 "s_endpgm" | "s_endpgm_saved" | "s_code_end" | "s_barrier" | "s_icache_inv" | "s_sendmsg"
                 | "s_sendmsghalt" | "s_wakeup" | "s_round_mode" | "s_denorm_mode" | "s_ttracedata" => {
-                    let w = inst.words.clone();
-                    self.out.raw(&w);
+                    self.out.raw(&inst.words);
                 }
                 _ => return Err("a program-control instruction"),
             }
@@ -1204,8 +1204,7 @@ impl Fold<'_> {
             {
                 return Err("EXEC as a scalar memory operand");
             }
-            let w = inst.words.clone();
-            self.out.raw(&w);
+            self.out.raw(&inst.words);
             return Ok(());
         }
         let Fields::Sop { dst, src, .. } = inst.fields(true) else {
@@ -1336,7 +1335,7 @@ impl Fold<'_> {
             return Ok(());
         }
         // Anything else: the console's operation, EXEC renamed.
-        let mut w = inst.words.clone();
+        let mut w = inst.words;
         let rename = |w: u32, shift: u32, bits: u32| -> Result<u32, Why> {
             let mask = (1 << bits) - 1;
             let c = w >> shift & mask;
