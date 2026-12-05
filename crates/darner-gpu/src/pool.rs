@@ -495,6 +495,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Bytes in the free ranges of retained blocks.
     free_bytes: u64,
+    /// Largest raw free range, cached for repeated upload admission checks.
+    widest: std::cell::OnceCell<u64>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
@@ -521,6 +523,8 @@ enum Fit {
     /// As [`Fit::Best`] with `DARNER_TEX_COMPACT=1` ([`tex_compact`]), else
     /// as [`Fit::Fullest`]: the pools of textures.
     Textures,
+    /// As [`Fit::Best`] with `DARNER_PARK_BEST_FIT=1` for shared-memory heaps.
+    Parked,
     /// The free range with the least left over ([`Pool::best_fit`]), while
     /// the blocks that hold something have [`COMPACT_SLACK`] free.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -565,10 +569,17 @@ impl<B: Clone> Pool<B> {
         pool
     }
 
+    const fn parked() -> Pool<B> {
+        let mut pool = Self::with_budget(PARK_SPARE, &PARK_SPARES);
+        pool.fit = Fit::Parked;
+        pool
+    }
+
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
         Pool {
             blocks: Vec::new(),
             free_bytes: 0,
+            widest: std::cell::OnceCell::new(),
             resting: VecDeque::new(),
             spare: 0,
             most,
@@ -585,9 +596,44 @@ impl<B: Clone> Pool<B> {
         let best = match self.fit {
             Fit::Fullest => false,
             Fit::Textures => tex_compact(),
+            Fit::Parked => crate::asked_for!("DARNER_PARK_BEST_FIT"),
             Fit::Best => true,
         };
         best && self.slack() >= COMPACT_SLACK
+    }
+
+    /// Whether any free range passes the same conservative alignment test
+    /// as [`widest_for`]. Stop at the first fit. On a miss the full scan
+    /// already found the maximum, so later misses need not scan again.
+    fn has_padded_range(&self, bytes: u64, align: u64) -> bool {
+        let Some(need) = bytes.checked_add(align - 1).filter(|&need| need <= self.free_bytes) else {
+            return false;
+        };
+        if let Some(&widest) = self.widest.get() {
+            return widest >= need;
+        }
+        let mut widest = 0;
+        for range in self.free_ranges() {
+            if range >= need {
+                return true;
+            }
+            widest = widest.max(range);
+        }
+        let _ = self.widest.set(widest);
+        false
+    }
+
+    fn free_ranges(&self) -> impl Iterator<Item = u64> + '_ {
+        self.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied()
+    }
+
+    fn widest_free(&self) -> u64 {
+        *self.widest.get_or_init(|| self.free_ranges().max().unwrap_or(0))
+    }
+
+    fn took_range(&mut self, len: u64) {
+        self.free_bytes -= len;
+        self.widest.take();
     }
 
     /// The free bytes of the blocks that hold something (not those of
@@ -716,7 +762,7 @@ impl<B: Clone> Pool<B> {
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
         if found.is_some() {
-            self.free_bytes -= len;
+            self.took_range(len);
         }
         Some(found)
     }
@@ -736,7 +782,7 @@ impl<B: Clone> Pool<B> {
     fn add_and_cut(&mut self, memory: B, size: u64, made: u64, len: u64, align: u64) -> Option<(usize, u64)> {
         let i = self.add(memory, size, made);
         let start = self.blocks[i].as_mut()?.free.take(len, align)?;
-        self.free_bytes -= len;
+        self.took_range(len);
         Some((i, start))
     }
 
@@ -775,6 +821,7 @@ impl<B: Clone> Pool<B> {
         let since = crate::host::now_ms();
         self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since, held: 0 });
         self.free_bytes += size;
+        self.widest.take();
         self.grew = since;
         i
     }
@@ -800,6 +847,7 @@ impl<B: Clone> Pool<B> {
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 self.free_bytes += piece.len;
+                self.widest.take();
                 block.held = block.held.saturating_sub(piece.len);
                 any |= block.free.whole(block.size);
             }
@@ -814,6 +862,7 @@ impl<B: Clone> Pool<B> {
                     spare += 1;
                     if spare > most {
                         self.free_bytes -= empty.size;
+                        self.widest.take();
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(empty.size, Ordering::Relaxed);
                         if let Some(empty) = block.take() { retired.push(empty.memory); }
@@ -1384,11 +1433,20 @@ pub(crate) fn parked_room() -> u64 {
     lock(&PARKED).free_bytes + lock(&PARKED_SMALL).free_bytes
 }
 
-/// Widest free range a parked texture of `bytes` can take without a new block.
-fn parked_widest_free(bytes: u64) -> u64 {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    let small = (small_apart() && small_placement()).then(|| widest(&lock(&PARKED_SMALL)));
-    widest_for(bytes, widest(&lock(&PARKED)), small)
+/// Whether a texture can reuse a free range, checking only the placement pools
+/// its estimated size permits ([`texture_pools_for`]).
+fn has_texture_range(
+    bytes: u64,
+    large: &'static Mutex<Pool<ID3D12Heap>>,
+    small: &'static Mutex<Pool<ID3D12Heap>>,
+) -> bool {
+    let large_fits = || lock(large).has_padded_range(bytes, 64 << 10);
+    let small_fits = || lock(small).has_padded_range(bytes, u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT));
+    match texture_pools_for(bytes, small_apart() && small_placement()) {
+        TexturePools::Large => large_fits(),
+        TexturePools::Small => small_fits(),
+        TexturePools::Both => large_fits() && small_fits(),
+    }
 }
 
 /// Whether a texture of `bytes` can be placed with `DARNER_TEX_PARK=1`
@@ -1403,10 +1461,8 @@ pub(crate) fn park_has_room(bytes: u64) -> bool {
         return true;
     }
     let need = if small_placement() { bytes.max(4096) } else { bytes.max(64 << 10) };
-    if parked_room() >= need && parked_widest_free(need) >= need {
-        return true;
-    }
-    card_hole_allowed() && texture_room() >= need && texture_widest_free(need) >= need
+    has_texture_range(need, &PARKED, &PARKED_SMALL)
+        || card_hole_allowed() && has_texture_range(need, &TEXTURES, &SMALL)
 }
 
 /// Empty parked blocks kept per parked pool (the PC's memory).
@@ -1415,10 +1471,10 @@ static PARK_SPARES: AtomicUsize = AtomicUsize::new(PARK_SPARE);
 /// Blocks of parked textures made ahead at most ([`Ripe`]).
 const PARK_AHEAD: usize = 1;
 
-static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::parked());
 /// The parked textures placed at multiples of 4 KiB, apart as on the card
 /// ([`small_apart`]).
-static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::parked());
 
 /// The parked pool for a texture of `alignment`.
 fn parked_pool_for(alignment: u64, apart: bool) -> &'static Mutex<Pool<ID3D12Heap>> {
@@ -1757,20 +1813,31 @@ pub(crate) fn texture_room() -> u64 {
 /// the line in 20 minutes with none refused at the whole card, and the card at
 /// 13.7 GB of a 10.6 GB budget.
 pub(crate) fn texture_widest_free(bytes: u64) -> u64 {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    let small = (small_apart() && small_placement()).then(|| widest(&lock(&SMALL)));
-    widest_for(bytes, widest(&lock(&TEXTURES)), small)
+    let small = (small_apart() && small_placement()).then(|| lock(&SMALL).widest_free());
+    widest_for(bytes, lock(&TEXTURES).widest_free(), small)
 }
 
-/// The bytes a texture of `bytes` that would get no new block can take: its
-/// pool's widest range after the start is aligned (`large`, `small`: each
-/// pool's widest range; `small` is `None` when small textures share the large
-/// pool). The host places a texture at 4 KiB, in the small pool, only when
+enum TexturePools {
+    Large,
+    Small,
+    Both,
+}
+
+/// The host places a texture at 4 KiB, in the small pool, only when
 /// its most detailed level is 64 KiB or less: a texture of 64 KiB or less in
 /// all goes there, one over 256 KiB cannot (its first level is over 64 KiB
 /// whatever its levels and layers), and between the two, where the size alone
-/// does not tell, it must fit in either. Before, a large texture was refused
-/// on the small pool's room (#4199 review).
+/// does not tell, check both pools.
+fn texture_pools_for(bytes: u64, separate_small_pool: bool) -> TexturePools {
+    match (separate_small_pool, bytes) {
+        (true, 0..=0x1_0000) => TexturePools::Small,
+        (true, 0x1_0001..=0x4_0000) => TexturePools::Both,
+        _ => TexturePools::Large,
+    }
+}
+
+/// The widest range in the possible pools, after conservative alignment
+/// padding. `small` is `None` when there is no separate small pool.
 fn widest_for(bytes: u64, large: u64, small: Option<u64>) -> u64 {
     const LARGE_ALIGN: u64 = 64 << 10;
     const SMALL_ALIGN: u64 = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
@@ -1778,10 +1845,10 @@ fn widest_for(bytes: u64, large: u64, small: Option<u64>) -> u64 {
     let Some(small) = small.map(|s| s.saturating_sub(SMALL_ALIGN - 1)) else {
         return large;
     };
-    match bytes {
-        0..=0x1_0000 => small,
-        0x1_0001..=0x4_0000 => large.min(small),
-        _ => large,
+    match texture_pools_for(bytes, true) {
+        TexturePools::Large => large,
+        TexturePools::Small => small,
+        TexturePools::Both => large.min(small),
     }
 }
 
@@ -2501,7 +2568,7 @@ pub(crate) unsafe fn texture_moved(
             align,
         )?;
         let at = p.blocks[i].as_mut()?.free.take_in(start, len, align)?;
-        p.free_bytes -= len;
+        p.took_range(len);
         let (piece, heap, _) = p.taken(i, at, len, ripe)?;
         Some((piece, heap))
     })?;
@@ -3415,6 +3482,67 @@ mod tests {
         let _ = pool.take(BLOCK / 2, 65536, 0, || Some(1)).unwrap();
         let _ = pool.take(BLOCK / 4, 65536, 0, || None).unwrap();
         assert!(!pool.best_fits());
+    }
+
+    #[test]
+    fn parked_best_fit_leaves_space_for_a_larger_upload() {
+        const MIB: u64 = 1 << 20;
+        let place = |fit| {
+            let mut pool = Pool::parked();
+            // Exercise the two placement policies without changing process environment.
+            assert_eq!(pool.fit, Fit::Parked);
+            pool.fit = fit;
+            for (i, holes) in [
+                [(0, 16), (32, 4), (40, 8), (56, 8)],
+                [(0, 9), (16, 9), (32, 9), (48, 9)],
+            ].into_iter().enumerate() {
+                let block = pool.add(i, BLOCK, 0);
+                let ranges: BTreeMap<_, _> = holes.into_iter()
+                    .map(|(start, len)| (start * MIB, len * MIB))
+                    .collect();
+                let free = ranges.values().sum::<u64>();
+                let b = pool.blocks[block].as_mut().unwrap();
+                b.free = Ranges(ranges);
+                b.held = BLOCK - free;
+                pool.free_bytes -= b.held;
+            }
+            pool.take(4 * MIB, 64 << 10, 0, || None).unwrap();
+            let (large, ..) = pool.take(16 * MIB, 64 << 10, 0, || Some(2)).unwrap();
+            (large.block, pool.blocks(), pool.census().bytes)
+        };
+        assert_eq!(place(Fit::Fullest), (2, 3, 192 * MIB));
+        assert_eq!(place(Fit::Best), (0, 2, 128 * MIB));
+    }
+
+    #[test]
+    fn pool_range_test_matches_the_previous_conservative_width() {
+        let pool = holed(Fit::Fullest);
+        let widest = pool.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap();
+        for align in [4 << 10, 64 << 10] {
+            let usable = widest - (align - 1);
+            for bytes in [1, usable - 1, usable, usable + 1, BLOCK, u64::MAX] {
+                assert_eq!(pool.has_padded_range(bytes, align), usable >= bytes);
+            }
+        }
+        assert!(!Pool::<u32>::parked().has_padded_range(1, 4 << 10));
+    }
+
+    #[test]
+    fn cached_free_width_follows_growth_placement_and_reclaim() {
+        let mut pool: Pool<u32> = Pool::parked();
+        let align = 64 << 10;
+        assert_eq!(pool.widest_free(), 0);
+        let (first, ..) = pool.take(BLOCK / 2, align, 0, || Some(0)).unwrap();
+        assert_eq!(pool.widest_free(), BLOCK / 2);
+        let (second, ..) = pool.take(BLOCK / 2, align, 0, || None).unwrap();
+        assert_eq!(pool.widest_free(), 0);
+        pool.give(first, 0);
+        assert_eq!(pool.widest_free(), 0);
+        drop(pool.rested(REST));
+        assert_eq!(pool.widest_free(), BLOCK / 2);
+        pool.give(second, REST);
+        drop(pool.reclaim(2 * REST, 0, true));
+        assert_eq!(pool.widest_free(), 0);
     }
 
     #[test]
