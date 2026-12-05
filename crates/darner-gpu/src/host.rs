@@ -3826,6 +3826,9 @@ fn record_twin_copy(
         { let _m = crate::marks::copy(list, "ours: texture twin, whole"); unsafe { list.CopyResource(to, from) }; }
         return;
     };
+    // The plane is copied through it, both ways: a use, for the card ledger's
+    // list of the largest (it hangs on the twin, which keeps it).
+    crate::cardledger::touch(through);
     // A stencil plane and its twin: each mip and slice of the plane goes
     // into the buffer, laid out as the host lays the plane out for copies,
     // and from the buffer into the other texture, whole subresources both
@@ -9913,6 +9916,9 @@ impl Host {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu().filter(|_| had(shadow)), shadow.card_hash_size()) else {
                             continue;
                         };
+                        // The "before" hashes are read (and taken again for what
+                        // was sent up): a use of them for the card ledger.
+                        shadow.card_before_used();
                         // No twin (it cost the card the copy's size again,
                         // 399 MB in run 75): `before` holds a 128-bit hash
                         // of each 64 KiB piece. The pieces just sent up are
@@ -10178,6 +10184,9 @@ impl Host {
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
+                            // The batched compare reads and takes these hashes:
+                            // a use of them for the card ledger.
+                            r.shadow.card_before_used();
                             // (What is only looked at keeps its hashes: what
                             // changed there is the next declared range's to land.)
                             // (`lazy`'s keep what they find: a piece left out
@@ -10258,6 +10267,9 @@ impl Host {
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
+                            // The compare reads and takes these hashes: a use of
+                            // them for the card ledger.
+                            r.shadow.card_before_used();
                             let buf_gpu = r.shadow.buffer_gpu();
                             if last_bound != (buf_gpu, before_gpu) {
                                 list.SetComputeRootShaderResourceView(1, buf_gpu);
@@ -15019,6 +15031,12 @@ impl HostList {
         let (buffer, offset) = budget.place();
         let data = budget.data();
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        if let Some(card) = card {
+            // The clamp's notes are written through it (`crate::indirect`): a
+            // use, for the card ledger's list of the largest. The list keeps it
+            // while it is alive, so nothing else would tell that frame.
+            crate::cardledger::touch(card);
+        }
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -15153,6 +15171,10 @@ impl HostList {
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
         {
+            // The clamped arguments are written into it again (`crate::indirect`):
+            // a use, for the card ledger's list of the largest. It is kept from
+            // recording to recording, so nothing else would tell that frame.
+            crate::cardledger::touch(buffer);
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
@@ -15199,7 +15221,12 @@ impl HostList {
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        let batch = args.0[buffer].clone();
+        // The batch's arguments are written into it: a use, for the card
+        // ledger's list of the largest (it is kept from recording to recording,
+        // so nothing else would tell that frame).
+        crate::cardledger::touch(&batch);
+        Some((batch, i * JOBS * SLOT, state))
     }
 
     /// Before the list closes: the buffers of `HostList::between` go back to

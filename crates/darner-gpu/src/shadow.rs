@@ -10970,6 +10970,17 @@ impl Shadow {
         self.card.as_ref()?.before.get().map(|b| b.gpu)
     }
 
+    /// A submission's compare reads (and hashes anew) this copy's "before"
+    /// hashes: the card ledger counts the frame as a use of them. Without it
+    /// the list of the largest objects keeps telling them as unused since they
+    /// were made, which is the one thing that would have them moved off the
+    /// card while every submission of the run reads them.
+    pub(crate) fn card_before_used(&self) {
+        if let Some(before) = self.card.as_ref().and_then(|c| c.before.get()) {
+            crate::cardledger::touch(before.resource());
+        }
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
     /// its "before" twin with `make` (bytes to a buffer, or a slot of a
     /// shared one: [`BeforeSide`]) if it has none.
