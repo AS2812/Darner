@@ -23195,6 +23195,14 @@ mod refresh_tests {
     /// is so no more once something wrote it.
     #[test]
     fn unchanged_ranges_are_known() {
+        // The watch journal's test lock, not `one_submission`'s: the tests of `watch::`
+        // that ask hold only that one, so with the other this asking and theirs ended
+        // each other's. Every test that holds `one_submission`'s holds this one too
+        // while it asks, so this one keeps those out as well, and a test that holds one
+        // lock is in no order of two. Held for the whole test, like the others here: the
+        // writes between the askings are this test's, and another test's asking could
+        // take one of them before this one asks.
+        let _view = crate::watch::one_view_test();
         for view in [false, true] {
             let region = title(8 * PAGE, view);
             // (A page read for the first time counts as written.)
@@ -23205,12 +23213,6 @@ mod refresh_tests {
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
-                // The watch journal's test lock, not `one_submission`'s: the tests of
-                // `watch::` that ask hold only that one, so with the other this asking and
-                // theirs ended each other's. Every test that holds `one_submission`'s
-                // holds this one too while it asks, so this one keeps those out as well,
-                // and a test that holds one lock is in no order of two.
-                let _view = crate::watch::one_view_test();
                 // The submission's one asking, which takes two ranges. (Again
                 // if a submission of another test ended it.)
                 let mut known = false;
