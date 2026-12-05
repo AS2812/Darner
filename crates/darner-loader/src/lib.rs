@@ -49,11 +49,15 @@ mod sampler;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
+pub mod ps5_rumble;
+#[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
 mod tls;
+#[cfg(windows)]
+pub mod vehicle_notch;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]

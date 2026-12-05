@@ -32,6 +32,11 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
+#[cfg(any(windows, test))]
+mod ps5_trigger;
+// The PS5 build's haptics on a DualSense's actuators (DARNER_DS_HAPTICS=1), from lobomfz/VIctory-xmem#273.
+#[cfg(any(windows, test))]
+mod haptics;
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
@@ -2023,6 +2028,8 @@ static READING: Table<33> = Table([
 pub(crate) fn module() -> HleModule {
     #[cfg(windows)]
     playstation::install_hook();
+    #[cfg(windows)]
+    haptics::install();
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
