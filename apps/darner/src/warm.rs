@@ -884,16 +884,17 @@ mod tests {
     fn warm_stderr_fixture() {
         let Some(mode) = std::env::var_os("DARNER_TEST_WARM_STDERR_FIXTURE") else { return };
         let mode = mode.to_str().unwrap();
+        // Serial libtest leaves its status line open, so start each "at" record on a new line.
         if matches!(mode, "flood" | "success") {
             let mut out = std::io::stderr().lock();
             out.write_all(&[b'x'; 96 * 1024]).unwrap();
             out.write_all(b"diagnostic\xff\x1b\n").unwrap();
             out.flush().unwrap();
-            println!("at 42");
+            println!("\nat 42");
             println!("made 42 0.25 0");
             std::io::stdout().flush().unwrap();
         } else if mode == "active" {
-            println!("at 42");
+            println!("\nat 42");
             std::io::stdout().flush().unwrap();
         } else if mode == "watchdog" {
             thread::sleep(Duration::from_secs(12));
