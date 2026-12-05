@@ -10046,6 +10046,11 @@ mod tests {
                 )
             }
             .unwrap();
+            // vkd3d-proton reports buffer support where the Vulkan driver has
+            // it, which can include these formats; then the view is valid there.
+            if crate::resource::on_wine() && support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0 {
+                continue;
+            }
             assert_eq!(support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0, 0);
             assert!(
                 !buffer_view_ok(format, 0, 16, 0, false, 4096, false),
