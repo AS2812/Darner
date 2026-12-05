@@ -219,10 +219,10 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
     # NVIDIA's files: where DARNER_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else darner.exe's.
     $sl = if ($env:DARNER_STREAMLINE_DIR) { $env:DARNER_STREAMLINE_DIR } else {
         @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $darnerHome 'nvidia-sdk\Streamline\bin\x64')) |
-        Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
     }
     if (-not $sl) { $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
-    if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
+    if (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
         $settings.DARNER_DLSS = '1'; $settings.DARNER_DLSS_MODE = $Dlss; $settings.DARNER_STREAMLINE_DIR = $sl
@@ -245,7 +245,7 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
 # AMD's FidelityFX DLLs: where DARNER_FIDELITYFX_DIR says, else where Get-AMD-FSR.cmd puts them, else darner.exe's.
 $fx = if ($env:DARNER_FIDELITYFX_DIR) { $env:DARNER_FIDELITYFX_DIR } else {
     @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $darnerHome 'amd-fidelityfx')) |
-    Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
+    Where-Object { Test-Path -LiteralPath (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
 }
 if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
 if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
@@ -256,7 +256,7 @@ if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).Provider
 if ($FgType -eq 'fsr4') {
     $settings.DARNER_PC_FSR = '1'; $settings.DARNER_FIDELITYFX_DIR = $fx
     $settings.DARNER_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
         Write-Host ((Get-DarnerText 'launcher.sdk.fsr_missing') -f $fx)
         Write-Host (Get-DarnerText 'launcher.sdk.fsr_fetch')
     }
@@ -269,7 +269,7 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
     # console: it needs DLSS for the upscaling.
     $settings.DARNER_FSR_FRAMEGEN = if ($FgType -eq 'fsr4') { '4' } else { '1' }; $settings.DARNER_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
         Write-Host ((Get-DarnerText 'launcher.sdk.fsr3_missing') -f $fx)
         Write-Host (Get-DarnerText 'launcher.sdk.fsr3_fetch')
     }
@@ -437,7 +437,7 @@ function Complete-FullRelease {
     Write-Host (Get-DarnerText 'launcher.build.pgo_hash_mismatch') -ForegroundColor Yellow
     $began = Get-Date
     $final = Join-Path $pgoStage2Dir 'release\darner.exe'
-    Push-Location $repo
+    Push-Location -LiteralPath $repo
     try { & (Join-Path $PSScriptRoot 'pgo.ps1') use -TargetDir $pgoStage2Dir; $built = $true }
     catch { Write-Host "$_"; $built = $false }
     finally { Pop-Location }
@@ -472,7 +472,7 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
     # after a git pull, and the game played was not the checkout's. Cargo rebuilds only what changed; with
     # nothing changed it compiles and links nothing (0.35 s for the release build, 2026-12-03).
     Write-Host (Get-DarnerText 'launcher.build.building')
-    Push-Location $repo
+    Push-Location -LiteralPath $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p darner --features diagnostics }
         elseif ($Build -eq 'fast') { cargo build --locked --profile fast -p darner }
@@ -514,9 +514,9 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
     # A failed build leaves the last darner.exe in place: started anyway, it would play the old code.
     if ($LASTEXITCODE -ne 0) { Write-Host ((Get-DarnerText 'launcher.build.failed') -f $darner); exit 1 }
     if ($pgoStage2) { Complete-FullRelease }
-    if (-not (Test-Path $darner)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $darner); exit 1 }
+    if (-not (Test-Path -LiteralPath $darner -PathType Leaf)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $darner); exit 1 }
 }
-elseif (-not (Test-Path $darner)) {
+elseif (-not (Test-Path -LiteralPath $darner -PathType Leaf)) {
     Write-Host ((Get-DarnerText 'launcher.build.rust_missing') -f $darner); exit 1
 }
 if ($pgoTraining) {
@@ -608,7 +608,7 @@ $log = Join-Path $logs ('darner-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
-Push-Location $repo   # darner.toml is read from here
+Push-Location -LiteralPath $repo   # darner.toml is read from here
 try {
     if ($clearShaders) {
         & $darner clear-shaders 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# clear-shaders: $line"); $line }
