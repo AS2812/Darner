@@ -10,8 +10,8 @@ Each run gets a folder of its own (default: <cache_dir's parent>\bench\<time>-<l
 holding the log, frames captured every -CaptureEvery seconds, the load
 sampled every -SampleEvery seconds (samples.csv), the run's copy of the
 title's data, summary.md and summary.json. The summary gives medians and
-means of the frame lines, the p99 frame time (99th percentile of every
-frame's time) and fps by draws per frame (median, interquartile range and
+means of the frame lines, the p99 frame time (99th percentile of complete intervals
+inside the window) and fps by draws per frame (median, interquartile range and
 frame lines of each band). With a switch set to alt* the summary mixes the
 two regimes: compare them band by band from the log instead.
 
@@ -195,8 +195,8 @@ $lineRe = [regex]('^(?<ts>\S+Z)\s+INFO darner_gpu::host: (?<fps>[\d.]+) fps, (?<
     'dropped (?<dropped>\d+) (?:without a host pipeline|draws or dispatches) \((?<making>\d+) being made\)')
 $worldDraws = 500
 # The frame log's line of every frame's length (diagnostics builds).
-# (host.rs `FrameTimes::line`: every 5 s, lengths in tenths of a millisecond.)
-$timesRe = [regex]'^(?<ts>\S+Z)\s+INFO darner_gpu::framelog: frame times: .*?; each \(0\.1 ms\): (?<each>[\d ]+)'
+# FrameTimes::line prints the batch after its last present. Its lengths are rounded up.
+$timesRe = [regex]'^(?<ts>\S+Z)\s+INFO darner_gpu::framelog: frame times: (?<count>\d+) frames in (?<span>[\d.]+) s \((?<lost>\d+) not kept\): .*?; each \(0\.1 ms\): (?<each>[\d ]+)\s*$'
 # DLSS and frame generation, once a second (streamline.rs `line`): to check the run had what was asked.
 $dlssRe = [regex]'^(?<ts>\S+Z)\s+INFO darner_gpu::streamline: DLSS per frame: (?<up>[\d.]+) upscalings by DLSS'
 $fgRe = [regex]('^(?<ts>\S+Z)\s+INFO darner_gpu::streamline: DLSS Frame Generation: (?<on>\d+) presents with it on, ' +
@@ -235,7 +235,15 @@ function Show-Compare([string[]]$dirs) {
     }
     ''
     'Medians of the 5-second frame lines in each run''s window; the ms columns are per frame; fps are frames the title renders.'
-    'p99 frame time: the 99th percentile of every frame''s time in the window (frame log); 1 % low fps = 1000 / p99 ms.'
+    'p99 frame time is the 99th percentile of the selected frame intervals; 1 % low fps = 1000 / p99 ms.'
+    foreach ($r in $runs) {
+        if ($null -ne $r.p99_ms -and -not $r.frame_time_selection) {
+            ('- ' + $r.label + ': older percentile summary used entire log batches; use -From to recalculate.')
+        }
+        foreach ($note in @($r.notes) -match '^frame (?:log|percentiles) ') {
+            ('- ' + $r.label + ': ' + $note)
+        }
+    }
     'GPU busy % and VRAM: window means of nvidia-smi samples (a busy share says nothing about the limit by itself).'
     ''
     # The same runs band by band: fps of the median frame line in each.
@@ -271,6 +279,64 @@ function Get-Percentile([double[]]$values, [double]$p) {
     if ($values.Count -eq 0) { return $null }
     $sorted = [double[]]($values | Sort-Object)
     return $sorted[[int][math]::Min($sorted.Count - 1, [math]::Ceiling($p * $sorted.Count) - 1)]
+}
+
+# Only intervals wholly inside the requested window. The previous report happened before the
+# first present of this batch finished, and this report happened after the last one finished.
+# A printed interval of n tenths lasted between max(0,n-1) and n tenths. Those bounds let us
+# keep even short windows between reports without putting a boundary frame on the wrong side.
+function Get-WindowFrameTimes($batches, [datetime]$worldAt, [datetime]$from, [datetime]$to, $notes) {
+    $kept = [Collections.Generic.List[double]]::new()
+    $width = ($to - $from).TotalMilliseconds
+    $uncertain = 0
+    for ($i = 1; $i -lt $batches.Count; $i++) {
+        $batch = $batches[$i]
+        $previous = $batches[$i - 1].at
+        # A batch following the cutoff report ends its first frame after the window.
+        # Keep scanning in case a later stamp crosses back.
+        if ($previous -ge $to -and $batch.at -gt $to) { continue }
+        $span = ($batch.at - $previous).TotalMilliseconds
+        if ($span -le 0) {
+            $notes.Add('frame percentiles unavailable: frame-log timestamps went backwards or repeated')
+            return
+        }
+        if ($batch.at -lt $worldAt) { continue }
+        # The producer prints its monotonic batch duration to 0.1 s. A missing report or
+        # a change of wall clock can put its frame times in a different window.
+        # Allow 50 ms for rounding and 1 ms for printing. If the clocks disagree during
+        # warmup, the window is ambiguous too: its bounds were set from the first world line.
+        if ([math]::Abs($span - $batch.spanMs) -gt 51) {
+            $notes.Add('frame percentiles unavailable: missing frame-log batch or inconsistent clocks')
+            return
+        }
+        if ($batch.at -lt $from) { continue }
+        if ($batch.lost -ne 0 -or $batch.count -ne $batch.each.Length) {
+            $notes.Add('frame percentiles unavailable: missing frame times in the window')
+            return
+        }
+        $firstEnd = ($previous - $from).TotalMilliseconds
+        $earliestStart = $firstEnd - $batch.each[0]
+        $latestEnd = ($batch.at - $from).TotalMilliseconds
+        foreach ($ms in $batch.each) { $latestEnd -= [math]::Max(0.0, $ms - 0.1) }
+        for ($j = 0; $j -lt $batch.each.Length; $j++) {
+            $ms = $batch.each[$j]
+            $shortest = [math]::Max(0.0, $ms - 0.1)
+            $latestEnd += $shortest
+            if ($earliestStart -ge 0 -and $latestEnd -le $width) {
+                $kept.Add($ms)
+            } elseif ($latestEnd - $shortest -ge 0 -and $earliestStart + $shortest -le $width) {
+                $uncertain++
+            }
+            if ($j -eq 0) { $earliestStart = $firstEnd } else { $earliestStart += $shortest }
+        }
+    }
+    if ($batches.Count -and ($batches[0].at -gt $from -or $batches[-1].at -lt $to)) {
+        $notes.Add('frame log does not bracket the entire window; frame percentiles cover only the recorded part')
+    }
+    if ($uncertain) {
+        $notes.Add("frame percentiles omit boundary intervals with ambiguous times at frame-log precision (count: $uncertain)")
+    }
+    return $kept
 }
 
 # A smoothness or flicker line's `name=value` fields.
@@ -375,6 +441,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         if ($t.Success) {
             $times.Add([pscustomobject]@{
                 at   = [datetime]::Parse($t.Groups['ts'].Value, $invariant).ToUniversalTime()
+                count = [int]$t.Groups['count'].Value
+                lost = [int]$t.Groups['lost'].Value
+                spanMs = 1000 * [double]::Parse($t.Groups['span'].Value, $invariant)
                 # Tenths of a millisecond in the line.
                 each = [double[]]@($t.Groups['each'].Value.Trim() -split '\s+' | ForEach-Object { [double]::Parse($_, $invariant) / 10 })
             })
@@ -441,7 +510,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $window = @($rows | Where-Object { $_.at -ge $from -and $_.at -le $to })
         # Every frame of the window, for the p99 frame time (the 99th percentile
         # of frame times; the 5-second lines average the long frames away).
-        $frameTimes = [double[]]@($times | Where-Object { $_.at -ge $from -and $_.at -le $to } | ForEach-Object { $_.each })
+        $frameTimes = [double[]]@(Get-WindowFrameTimes $times $world.at $from $to $notes)
         $dlssWin = @($dlssLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $fgWin = @($fgLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $smoothWin = @($smoothLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
@@ -598,6 +667,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         lines           = $window.Count
         median          = $median
         mean            = $mean
+        frame_time_selection = 'complete-intervals'
         frames          = $frameTimes.Count
         p99_ms          = $p99
         low1_fps        = if ($p99) { [math]::Round(1000 / $p99, 1) } else { $null }
@@ -648,7 +718,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                 (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it')
         }
     } else {
-        $md.Add('- p99 frame time: - (no frame times in the log; the frame log is on by default in diagnostics builds)')
+        $md.Add('- p99 frame time: - (no usable complete frame intervals in the window)')
     }
     if ($smooth) {
         $md.Add('- smoothness: ' + (Format-Number $smooth.pauses_per_min) + ' pauses (gaps over 150 ms) a minute, ' +
