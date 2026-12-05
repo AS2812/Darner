@@ -467,13 +467,13 @@ pub fn run(
     for (i, line) in darner_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
     }
-    // Without a playback device the title freezes at the story's loading screen (issue #305).
-    if darner_hle::modules::audio::output::has_playback_device() == Some(false) {
-        use darner_hle::modules::audio::output::NO_OUTPUT_NOTICE;
-        for (i, line) in NO_OUTPUT_NOTICE.iter().enumerate() {
+    let audio = darner_hle::modules::audio::output::startup_notice();
+    if !audio.is_empty() {
+        let lines: Vec<_> = audio.iter().map(String::as_str).collect();
+        for (i, line) in lines.iter().enumerate() {
             println!("{}{line}", if i == 0 { "audio          " } else { "               " });
         }
-        darner_hle::start_notice::add(&NO_OUTPUT_NOTICE);
+        darner_hle::start_notice::add(&lines);
     }
     if let Some(mode) = upscaler.filter(|_| fsr_path && !(asked.dlss || asked.framegen)) {
         println!("upscaling      the title's own FidelityFX at the {} scale (DARNER_FSR_PATH=1)", mode.name());
